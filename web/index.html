@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#1f4d3a">
+  <title>Dewey</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <header id="nav" hidden></header>
+  <main id="view"></main>
+  <section id="player" aria-label="Player" hidden>
+    <a id="p-book"><strong id="p-title"></strong><span id="p-track"></span></a>
+    <div class="controls">
+      <button id="p-prev" class="quiet" aria-label="Previous track">⏮&#xFE0E;</button>
+      <button id="p-back" class="quiet" aria-label="Back 15 seconds">−15</button>
+      <button id="p-play" aria-label="Play"></button>
+      <button id="p-fwd" class="quiet" aria-label="Forward 30 seconds">+30</button>
+      <button id="p-next" class="quiet" aria-label="Next track">⏭&#xFE0E;</button>
+    </div>
+    <div class="scrub">
+      <span id="p-now">0:00</span>
+      <input id="p-seek" type="range" min="0" max="0" value="0" step="1" aria-label="Position in track">
+      <span id="p-len">–:––</span>
+    </div>
+    <select id="p-rate" aria-label="Playback speed">
+      <option value="0.75">0.75×</option>
+      <option value="1">1×</option>
+      <option value="1.1">1.1×</option>
+      <option value="1.25">1.25×</option>
+      <option value="1.5">1.5×</option>
+      <option value="1.75">1.75×</option>
+      <option value="2">2×</option>
+    </select>
+  </section>
+  <div id="toast" role="status"></div>
+  <audio id="audio" preload="metadata"></audio>
+</body>
+</html>

@@ -1,0 +1,7 @@
+# This base runs as an unprivileged user whose home, /home/nonroot, is writable
+# and is the working directory, so by default the database is kept in
+# /home/nonroot/data and books are read from /home/nonroot/audiobooks.
+defaultBaseImage: gcr.io/distroless/static-debian12:nonroot
+defaultPlatforms:
+  - linux/amd64
+  - linux/arm64
