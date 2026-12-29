@@ -16,6 +16,7 @@ Create it before exposing the server to anyone else.
 | `-library` | `./audiobooks`   | Folder containing your audiobooks (only ever read)     |
 | `-data`    | `./data`         | Folder for the database (users, sessions and progress) |
 | `-addr`    | `127.0.0.1:8080` | Use `:8080` to allow phones and other computers        |
+| `-log-level` | `info`         | `debug`, `info`, `warn` or `error`                     |
 
 Dewey speaks plain HTTP. Put it behind an HTTPS reverse proxy (one that sets
 `X-Forwarded-Proto`) if it is reachable from outside your home network.
@@ -88,31 +89,65 @@ spec:
 Keep the data volume on block storage: SQLite is unreliable over NFS and SMB.
 The audiobooks volume can be either.
 
+## Logs
+
+Dewey logs to standard error, so `kubectl logs` shows it: one line per request,
+plus a line for each sign-in, account change, library scan, download and press of
+play. Lines include usernames, book titles and network addresses, but never
+passwords or session tokens. Behind a proxy, `forwarded_for` holds the address
+the proxy reported.
+
+Health checks, audio, covers and position saves come every few seconds, so they
+only appear at the `debug` level (`-log-level=debug`) unless they fail.
+
 ## Library layout
 
 Supported files: mp3, m4a, m4b, aac, ogg, oga, opus, flac, wav. Playback depends on the
 browser's support for the format.
 
     Audiobooks/
-      Some Book.m4b            a file at the top level is a book
+      The Expanse/                       a series
+        1 - Leviathan Wakes.m4b          a book in one file
+        1.5 - The Butcher.m4b
+        2 - Caliban's War/               a book in several files
+          1 - Prologue.mp3
+          2 - Bobbie.mp3
+      Some Book.m4b                      a file at the top level is a book
       Jane Austen/
-        Emma/                  a folder of audio files is a book
+        Emma/                            a folder of audio files is a book
           Chapter 1.mp3
           Chapter 2.mp3
           cover.jpg
       Dracula/
-        CD 1/  CD 2/           numbered CD/Disc/Part folders are joined
+        CD 1/  CD 2/                     numbered CD/Disc/Part folders are joined
       Stephen King/
-        It.m4b  Misery.m4b     .m4b files are separate books, unless they
-                               share an album tag
+        It.m4b  Misery.m4b               other .m4b files are separate books,
+                                         unless they share an album tag
 
-Titles, authors and covers come from the files' tags, falling back to file and
-folder names and to an image in the folder. The library is scanned at startup
+A series is a folder, at any depth, holding books named `number - name`.
+`Book 1 - Name`, `01 - Name` and `01. Name` work too. Numbers and titles come
+from these names, and chapter files named `number - name` are shown without the
+number.
+
+Numbered `.m4b` files are always separate books. Files of other types that sit
+directly in a folder, like `Dune/1 - Dune.mp3`, could also be the chapters of
+one book. They count as books of a series if each has its own album tag, or if
+the folder also has a numbered `.m4b` or numbered book folder. To be certain,
+put each book in a folder: `Dune/1 - Dune/1 - Dune.mp3`.
+
+Other titles, and authors and covers, come from the files' tags, falling back to
+file and folder names and to an image in the folder. An image named like the
+book (`1 - Leviathan Wakes.jpg`) also works. The library is scanned at startup
 and when the admin chooses Rescan. Progress is tied to file paths, so moving or
 renaming a book resets it.
 
 Chapters inside `.m4b` and `.m4a` files are listed on the book's page and used by
 the player's previous/next buttons and slider.
+
+## Downloads
+
+Every user can download a book from its page. A book in one file downloads as
+the original file, and one in several files as a ZIP.
 
 ## Listening on several devices
 

@@ -7,15 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/dhowden/tag"
 )
@@ -46,6 +48,9 @@ type Book struct {
 	Title    string  `json:"title"`
 	Author   string  `json:"author"`
 	HasCover bool    `json:"hasCover"`
+	Series   string  `json:"series,omitempty"`
+	SeriesID string  `json:"seriesId,omitempty"` // two authors may use the same name
+	Number   string  `json:"number,omitempty"`   // place in the series, like "2" or "1.5"
 	Tracks   []Track `json:"tracks"`
 
 	coverFile string // image file next to the audio, if there is no embedded cover
@@ -66,6 +71,8 @@ type Library struct {
 	mu    sync.RWMutex
 	books []*Book // sorted by title; replaced wholesale by Scan
 	byID  map[string]*Book
+	// Which book each file belongs to, by track ID.
+	byTrack map[string]*Book
 }
 
 func NewLibrary(root string) (*Library, error) {
@@ -102,28 +109,33 @@ func (l *Library) Book(id string) (*Book, bool) {
 	return b, ok
 }
 
+// BookOf returns the book that a track is part of.
+func (l *Library) BookOf(trackID string) (*Book, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	b, ok := l.byTrack[trackID]
+	return b, ok
+}
+
 func (l *Library) abs(rel string) string {
 	return filepath.Join(l.root, filepath.FromSlash(rel))
 }
 
-// Scan rebuilds the list of books. Files are grouped like this:
-//   - a file directly in the library root is a book of its own
-//   - a folder of audio files is one book, and "CD 1"-style subfolders are
-//     merged into their parent
-//   - .m4b files normally hold a whole book, so they are grouped by album tag
-//     instead, which lets an author folder contain several of them
+// Scan rebuilds the list of books. See groupFiles for what makes a book.
 func (l *Library) Scan() error {
 	l.scanMu.Lock()
 	defer l.scanMu.Unlock()
 
-	groups := map[string][]string{}
-	images := map[string]string{}
+	start := time.Now()
+	slog.Info("scanning the library", "path", l.root)
+	var files []string
+	images := map[string]string{} // by folder, and by path without extension
 	err := filepath.WalkDir(l.root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if p == l.root {
 				return err
 			}
-			log.Printf("scan: skipping %s: %v", p, err)
+			slog.Warn("scan: skipping what can't be read", "path", p, "err", err)
 			if d != nil && d.IsDir() {
 				return fs.SkipDir
 			}
@@ -146,59 +158,71 @@ func (l *Library) Scan() error {
 		dir, ext := path.Dir(rel), strings.ToLower(path.Ext(rel))
 
 		if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" {
-			name := strings.ToLower(strings.TrimSuffix(d.Name(), path.Ext(d.Name())))
+			images[strings.TrimSuffix(rel, path.Ext(rel))] = rel
+			name := strings.ToLower(baseName(rel))
 			if images[dir] == "" || name == "cover" || name == "folder" {
 				images[dir] = rel
 			}
 			return nil
 		}
-		if audioTypes[ext] == "" {
-			return nil
+		if audioTypes[ext] != "" {
+			files = append(files, rel)
 		}
-
-		key := dir
-		switch {
-		case dir == ".":
-			key = rel
-		case ext == ".m4b":
-			album := ""
-			if m := l.readTags(rel); m != nil {
-				album = strings.TrimSpace(m.Album())
-			}
-			// NUL cannot occur in a path, so this never collides with a folder.
-			key = dir + "\x00" + cmp.Or(album, d.Name())
-		case path.Dir(dir) != "." && discDir.MatchString(path.Base(dir)):
-			key = path.Dir(dir)
-		}
-		groups[key] = append(groups[key], rel)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
 
+	groups := groupFiles(files, func(rel string) string {
+		if m := l.readTags(rel); m != nil {
+			return strings.TrimSpace(m.Album())
+		}
+		return ""
+	})
 	books := make([]*Book, 0, len(groups))
 	byID := make(map[string]*Book, len(groups))
-	for key, files := range groups {
-		b := l.newBook(key, files, images)
+	byTrack := make(map[string]*Book, len(files))
+	for _, g := range groups {
+		b := l.newBook(g, images)
 		books = append(books, b)
 		byID[b.ID] = b
+		for _, t := range b.Tracks {
+			byTrack[t.ID] = b
+		}
 	}
-	slices.SortFunc(books, func(a, b *Book) int {
-		return cmp.Or(naturalCompare(a.Title, b.Title), cmp.Compare(a.ID, b.ID))
-	})
+	slices.SortFunc(books, compareBooks)
 
 	l.mu.Lock()
-	l.books, l.byID = books, byID
+	l.books, l.byID, l.byTrack = books, byID, byTrack
 	l.mu.Unlock()
+	slog.Info("library scanned", "books", len(books), "ms", time.Since(start).Milliseconds())
 	return nil
 }
 
-func (l *Library) newBook(key string, files []string, images map[string]string) *Book {
+// compareBooks puts series first, each in reading order, then other books by
+// title.
+func compareBooks(a, b *Book) int {
+	if (a.Series == "") != (b.Series == "") {
+		if a.Series != "" {
+			return -1
+		}
+		return 1
+	}
+	na, _ := strconv.ParseFloat(a.Number, 64) // 0 if not in a series
+	nb, _ := strconv.ParseFloat(b.Number, 64)
+	return cmp.Or(
+		naturalCompare(a.Series, b.Series), cmp.Compare(a.SeriesID, b.SeriesID), cmp.Compare(na, nb),
+		naturalCompare(a.Title, b.Title), cmp.Compare(a.ID, b.ID))
+}
+
+func (l *Library) newBook(g *group, images map[string]string) *Book {
+	key, files := g.key, g.files
 	slices.SortFunc(files, naturalCompare)
 	b := &Book{ID: pathID(key)}
-	for _, f := range files {
-		b.Tracks = append(b.Tracks, Track{ID: pathID(f), Title: baseName(f), rel: f})
+	titles := chapterTitles(files)
+	for i, f := range files {
+		b.Tracks = append(b.Tracks, Track{ID: pathID(f), Title: titles[i], rel: f})
 	}
 
 	first := files[0]
@@ -210,6 +234,11 @@ func (l *Library) newBook(key string, files []string, images map[string]string) 
 		b.Author = cmp.Or(strings.TrimSpace(m.AlbumArtist()), strings.TrimSpace(m.Artist()))
 		b.HasCover = pictureOf(m) != nil
 	}
+	if g.series != "" {
+		// The name says more than the tags, which often hold the series instead.
+		b.Series, b.SeriesID = path.Base(g.series), pathID(g.series)
+		b.Number, b.Title = g.number, g.title
+	}
 	if b.Title == "" {
 		if dir, _, isM4B := strings.Cut(key, "\x00"); len(files) > 1 && !isM4B {
 			b.Title = path.Base(dir)
@@ -217,9 +246,19 @@ func (l *Library) newBook(key string, files []string, images map[string]string) 
 			b.Title = baseName(first)
 		}
 	}
-	if dir := path.Dir(first); !b.HasCover && dir != "." {
-		b.coverFile = images[dir]
-		if b.coverFile == "" && discDir.MatchString(path.Base(dir)) {
+	if dir := path.Dir(first); !b.HasCover {
+		if len(files) == 1 {
+			b.coverFile = images[strings.TrimSuffix(first, path.Ext(first))] // "1 - Name.jpg"
+		}
+		if b.coverFile == "" && dir != "." {
+			b.coverFile = images[dir]
+			// Where a folder holds several books, a picture with some other name
+			// probably belongs to one of the others.
+			if name := strings.ToLower(baseName(b.coverFile)); strings.Contains(key, "\x00") && name != "cover" && name != "folder" {
+				b.coverFile = ""
+			}
+		}
+		if b.coverFile == "" && inDisc(first) {
 			b.coverFile = images[path.Dir(dir)]
 		}
 		b.HasCover = b.coverFile != ""
@@ -254,13 +293,13 @@ func (l *Library) Chapters(t Track) []Chapter {
 	}
 	f, err := os.Open(l.abs(t.rel))
 	if err != nil {
-		log.Printf("chapters: %v", err)
+		slog.Warn("can't read chapters", "path", t.rel, "err", err)
 		return nil
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		log.Printf("chapters: %v", err)
+		slog.Warn("can't read chapters", "path", t.rel, "err", err)
 		return nil
 	}
 	return readChapters(f, info.Size())
@@ -283,7 +322,7 @@ func (l *Library) readTags(rel string) (m tag.Metadata) {
 	// A malformed file must not take the server down.
 	defer func() {
 		if r := recover(); r != nil {
-			log.Printf("scan: bad tags in %s: %v", rel, r)
+			slog.Warn("scan: damaged tags", "path", rel, "err", r)
 			m = nil
 		}
 	}()

@@ -464,6 +464,30 @@ $('p-rate').onchange = () => {
   audio.playbackRate = audio.defaultPlaybackRate = Number($('p-rate').value);
   localStorage.setItem('rate', $('p-rate').value);
 };
+
+// Volume is remembered in this browser, since it suits the device, not the user.
+// Muting is not: opening Dewey to silence would be puzzling.
+function setVolume(percent) {
+  audio.volume = percent / 100;
+  audio.muted = false;
+  localStorage.setItem('volume', percent);
+}
+function paintVolume() {
+  const silent = audio.muted || audio.volume === 0;
+  $('p-volume').value = audio.muted ? 0 : Math.round(audio.volume * 100);
+  $('p-mute').classList.toggle('silent', silent);
+  $('p-mute').setAttribute('aria-pressed', silent);
+}
+audio.addEventListener('volumechange', paintVolume);
+$('p-volume').oninput = () => setVolume(Number($('p-volume').value));
+$('p-mute').onclick = () => {
+  if (audio.volume === 0) setVolume(50); // dragged to zero, so there is nothing to restore
+  else audio.muted = !audio.muted;
+};
+const savedVolume = parseInt(localStorage.getItem('volume'), 10);
+if (savedVolume >= 0 && savedVolume <= 100) audio.volume = savedVolume / 100;
+paintVolume();
+
 if ('mediaSession' in navigator) {
   const on = (action, fn) => {
     try { navigator.mediaSession.setActionHandler(action, fn); } catch { /* unsupported action */ }
@@ -497,6 +521,11 @@ function fraction(b) {
   return (index + (p.duration ? Math.min(1, p.position / p.duration) : 0)) / b.tracks.length;
 }
 
+function progressLabel(b) {
+  if (!b.progress) return '';
+  return b.progress.finished ? 'Finished' : `${Math.floor(fraction(b) * 100)}%`;
+}
+
 function progressText(b) {
   const p = b.progress;
   if (!p) return 'Not started';
@@ -523,20 +552,31 @@ function cover(b) {
 }
 
 let search = '';
+let layout = localStorage.getItem('layout') === 'list' ? 'list' : 'cards';
 
 function libraryView() {
   const card = (b) => h('a', { class: 'book', href: '#/book/' + b.id },
     cover(b),
     b.progress && h('progress', { max: 1, value: fraction(b), 'aria-label': 'Progress' }),
     h('div', { class: 'name' }, b.title),
-    h('div', { class: 'meta' }, b.author));
+    h('div', { class: 'meta' }, [b.number && `Book ${b.number}`, b.author].filter(Boolean).join(' · ')),
+    layout === 'list' && h('div', { class: 'state' }, progressLabel(b)));
 
-  const grid = h('div', { class: 'grid' });
+  const shelves = h('div');
   const none = h('p', { class: 'muted' });
   const draw = () => {
     const q = search.trim().toLowerCase();
-    const found = books.filter((b) => `${b.title} ${b.author}`.toLowerCase().includes(q));
-    grid.replaceChildren(...found.map(card));
+    const found = books.filter((b) => `${b.title} ${b.author} ${b.series || ''}`.toLowerCase().includes(q));
+    // The server lists series first, in reading order, then all other books.
+    const groups = new Map();
+    for (const b of found) {
+      const id = b.seriesId || '';
+      groups.set(id, [...(groups.get(id) || []), b]);
+    }
+    shelves.replaceChildren(...[...groups].map(([id, list]) => h('section', { class: 'shelf' },
+      id ? h('h2', {}, list[0].series, h('span', { class: 'muted' }, ` ${list.length} ${list.length === 1 ? 'book' : 'books'}`))
+        : groups.size > 1 && h('h2', {}, 'Other books'),
+      h('div', { class: layout === 'list' ? 'list' : 'grid' }, list.map(card)))));
     none.textContent = found.length ? ''
       : books.length ? 'No books match your search.'
       : user.isAdmin ? 'No books yet. Add audio files to your library folder, then choose Rescan.'
@@ -548,6 +588,17 @@ function libraryView() {
   });
   box.value = search;
   draw();
+
+  const choices = [['cards', 'Cards'], ['list', 'List']].map(([value, label]) => h('button', {
+    'aria-pressed': String(value === layout),
+    onclick: (e) => {
+      layout = value;
+      localStorage.setItem('layout', value);
+      for (const b of choices) b.setAttribute('aria-pressed', String(b === e.currentTarget));
+      draw();
+    },
+  }, label));
+  const toggle = h('div', { class: 'toggle', role: 'group', 'aria-label': 'Show books as' }, choices);
 
   const rescan = user.isAdmin && h('button', {
     class: 'quiet',
@@ -567,7 +618,7 @@ function libraryView() {
       }
     },
   }, 'Rescan');
-  return [h('div', { class: 'bar' }, h('h1', {}, 'Library'), box, rescan), grid, none];
+  return [h('div', { class: 'bar' }, h('h1', {}, 'Library'), box, toggle, rescan), shelves, none];
 }
 
 function bookView(id) {
@@ -578,12 +629,15 @@ function bookView(id) {
   return [h('div', { class: 'detail' },
     cover(b),
     h('div', {},
+      b.series && h('p', { class: 'series' }, `${b.series}, book ${b.number}`),
       h('h1', {}, b.title),
       b.author && h('p', { class: 'muted' }, b.author),
       h('p', {}, progressText(b)),
       h('div', { class: 'actions' },
         h('button', { onclick: () => player.resume(b) }, started ? 'Resume' : 'Play'),
-        b.progress && h('button', { class: 'quiet', onclick: () => player.goTo(b, 0, 0) }, 'Start over')),
+        b.progress && h('button', { class: 'quiet', onclick: () => player.goTo(b, 0, 0) }, 'Start over'),
+        h('a', { class: 'button', href: `/api/books/${b.id}/download`, download: true },
+          b.tracks.length > 1 ? 'Download ZIP' : 'Download')),
       list.length > 1 && h('ol', { class: 'tracks' }, list.map((e, i) =>
         h('li', {}, h('button', { onclick: () => player.goTo(b, e.index, e.start) },
           h('span', { class: 'num' }, String(i + 1)),

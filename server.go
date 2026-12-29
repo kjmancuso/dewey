@@ -1,13 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"embed"
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"log"
+	"log/slog"
 	"math"
-	"net"
 	"net/http"
 	"os"
 	"path"
@@ -25,6 +25,7 @@ var webFiles embed.FS
 const sessionCookie = "dewey_session"
 
 type Server struct {
+	log     *slog.Logger
 	store   *Store
 	library *Library
 	logins  loginLimiter
@@ -33,8 +34,8 @@ type Server struct {
 
 type userHandler func(w http.ResponseWriter, r *http.Request, u User)
 
-func NewServer(store *Store, library *Library) http.Handler {
-	s := &Server{store: store, library: library}
+func NewServer(store *Store, library *Library, logger *slog.Logger) http.Handler {
+	s := &Server{log: logger, store: store, library: library}
 	mux := http.NewServeMux()
 
 	static, err := fs.Sub(webFiles, "web")
@@ -55,6 +56,7 @@ func NewServer(store *Store, library *Library) http.Handler {
 	mux.HandleFunc("GET /api/books", s.user(s.listBooks))
 	mux.HandleFunc("GET /api/books/{book}/cover", s.user(s.cover))
 	mux.HandleFunc("GET /api/books/{book}/tracks/{track}", s.user(s.audio))
+	mux.HandleFunc("GET /api/books/{book}/download", s.user(s.download))
 	mux.HandleFunc("GET /api/books/{book}/chapters", s.user(s.chapters))
 	mux.HandleFunc("GET /api/books/{book}/progress", s.user(s.getProgress))
 	mux.HandleFunc("PUT /api/books/{book}/progress", s.user(s.saveProgress))
@@ -67,7 +69,7 @@ func NewServer(store *Store, library *Library) http.Handler {
 
 	// Rejects cross-site state-changing requests (CSRF).
 	protected := http.NewCrossOriginProtection().Handler(mux)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return s.logRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "same-origin")
@@ -79,7 +81,7 @@ func NewServer(store *Store, library *Library) http.Handler {
 			h.Set("Cache-Control", "no-cache")
 		}
 		protected.ServeHTTP(w, r)
-	})
+	}))
 }
 
 // --- helpers ---
@@ -87,12 +89,11 @@ func NewServer(store *Store, library *Library) http.Handler {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("write response: %v", err)
-	}
+	_ = json.NewEncoder(w).Encode(v) // fails only if the client has gone
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {
+	noteReason(w, msg)
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
@@ -104,8 +105,8 @@ func fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrNameTaken), errors.Is(err, ErrSetupDone), errors.Is(err, ErrOtherDevice):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
-		log.Printf("internal error: %v", err)
 		writeError(w, http.StatusInternalServerError, "something went wrong")
+		noteReason(w, err.Error()) // for the log only
 	}
 }
 
@@ -158,6 +159,7 @@ func (s *Server) user(next userHandler) http.HandlerFunc {
 			fail(w, err)
 			return
 		}
+		noteUser(w, u)
 		next(w, r, u)
 	}
 }
@@ -173,6 +175,7 @@ func (s *Server) admin(next userHandler) http.HandlerFunc {
 }
 
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u User) {
+	noteUser(w, u)
 	token, err := s.store.CreateSession(u.ID)
 	if err != nil {
 		fail(w, err)
@@ -237,6 +240,7 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	s.event(u, "created the first account", "ip", clientIP(r))
 	s.startSession(w, r, u)
 }
 
@@ -247,6 +251,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	u, ok := s.checkPassword(w, r, strings.TrimSpace(c.Username), c.Password)
 	if ok {
+		s.event(u, "signed in", "ip", clientIP(r))
 		s.startSession(w, r, u)
 	}
 }
@@ -254,14 +259,17 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 // checkPassword verifies a password subject to rate limiting, and writes the
 // error response itself when it fails.
 func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, username, password string) (User, bool) {
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	ip := clientIP(r)
 	key := ip + "|" + strings.ToLower(username)
 	if !s.logins.attempt(key) {
+		s.log.Warn("password check blocked after too many attempts", "ip", ip)
 		writeError(w, http.StatusTooManyRequests, "too many attempts, try again in a few minutes")
 		return User{}, false
 	}
 	u, err := s.store.Authenticate(username, password)
 	if errors.Is(err, ErrBadPassword) {
+		// An unknown name isn't logged: it may be a password in the wrong field.
+		s.log.Warn("wrong username or password", "user", cmp.Or(u.Username, "(unknown)"), "ip", ip)
 		writeError(w, http.StatusForbidden, "incorrect username or password")
 		return User{}, false
 	} else if err != nil {
@@ -274,6 +282,10 @@ func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, username,
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
+		if u, err := s.store.SessionUser(c.Value); err == nil {
+			noteUser(w, u)
+			s.event(u, "signed out")
+		}
 		if err := s.store.DeleteSession(c.Value); err != nil {
 			fail(w, err)
 			return
@@ -302,6 +314,7 @@ func (s *Server) changeOwnPassword(w http.ResponseWriter, r *http.Request, u Use
 		fail(w, err)
 		return
 	}
+	s.event(u, "changed their password")
 	s.startSession(w, r, u) // all sessions were revoked, including this one
 }
 
@@ -314,7 +327,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, _ User) {
 	writeJSON(w, http.StatusOK, users)
 }
 
-func (s *Server) createUser(w http.ResponseWriter, r *http.Request, _ User) {
+func (s *Server) createUser(w http.ResponseWriter, r *http.Request, admin User) {
 	var c credentials
 	if !readJSON(w, r, &c) {
 		return
@@ -328,24 +341,26 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request, _ User) {
 		fail(w, err)
 		return
 	}
+	s.event(admin, "added a user", "target", u.Username)
 	writeJSON(w, http.StatusCreated, u)
 }
 
-func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, _ User) {
+func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, admin User) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
-		err = ErrNotFound
-	} else {
-		err = s.store.DeleteUser(id)
+		fail(w, ErrNotFound)
+		return
 	}
+	name, err := s.store.DeleteUser(id)
 	if err != nil {
 		fail(w, err)
 		return
 	}
+	s.event(admin, "deleted a user", "target", name)
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) resetPassword(w http.ResponseWriter, r *http.Request, _ User) {
+func (s *Server) resetPassword(w http.ResponseWriter, r *http.Request, admin User) {
 	var req struct {
 		Password string `json:"password"`
 	}
@@ -358,21 +373,22 @@ func (s *Server) resetPassword(w http.ResponseWriter, r *http.Request, _ User) {
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
-		err = ErrNotFound
-	} else {
-		err = s.store.ResetPassword(id, req.Password)
+		fail(w, ErrNotFound)
+		return
 	}
+	name, err := s.store.ResetPassword(id, req.Password)
 	if err != nil {
 		fail(w, err)
 		return
 	}
+	s.event(admin, "reset a password", "target", name)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // --- books ---
 
 func (s *Server) listBooks(w http.ResponseWriter, r *http.Request, u User) {
-	progress, err := s.store.Progress(u.ID)
+	progress, err := s.progress(u)
 	if err != nil {
 		fail(w, err)
 		return
@@ -383,7 +399,7 @@ func (s *Server) listBooks(w http.ResponseWriter, r *http.Request, u User) {
 	}
 	items := []item{}
 	for _, b := range s.library.Books() {
-		items = append(items, item{b, usable(b, progress[b.ID])})
+		items = append(items, item{b, progress[b.ID]})
 	}
 	writeJSON(w, http.StatusOK, items)
 }
@@ -430,6 +446,10 @@ func (s *Server) audio(w http.ResponseWriter, r *http.Request, _ User) {
 		fail(w, ErrNotFound)
 		return
 	}
+	s.serveTrack(w, r, t)
+}
+
+func (s *Server) serveTrack(w http.ResponseWriter, r *http.Request, t Track) {
 	f, err := os.Open(s.library.abs(t.rel))
 	if errors.Is(err, fs.ErrNotExist) {
 		fail(w, ErrNotFound)
@@ -449,14 +469,34 @@ func (s *Server) audio(w http.ResponseWriter, r *http.Request, _ User) {
 	http.ServeContent(w, r, "", info.ModTime(), f) // handles Range, for seeking
 }
 
-// usable drops progress that points at a file which no longer exists.
-func usable(b *Book, p *Progress) *Progress {
-	if p != nil {
-		if _, ok := b.Track(p.TrackID); !ok {
-			return nil
+// progress returns the user's progress keyed by book ID, for books that exist.
+//
+// A book's ID changes when its files are grouped differently, for example when
+// one book turns out to be several. Files keep their IDs, so progress saved
+// under an old book ID moves to the book its file is in now.
+func (s *Server) progress(u User) (map[string]*Progress, error) {
+	saved, err := s.store.Progress(u.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]*Progress, len(saved))
+	moved := map[string]*Progress{}
+	for id, p := range saved {
+		b, ok := s.library.BookOf(p.TrackID)
+		switch {
+		case !ok: // the file is gone
+		case b.ID == id:
+			out[id] = p
+		case moved[b.ID] == nil || p.UpdatedAt > moved[b.ID].UpdatedAt:
+			moved[b.ID] = p
 		}
 	}
-	return p
+	for id, p := range moved {
+		if out[id] == nil {
+			out[id] = p
+		}
+	}
+	return out, nil
 }
 
 // chapters returns the chapters inside each of the book's files, by track ID.
@@ -481,12 +521,12 @@ func (s *Server) getProgress(w http.ResponseWriter, r *http.Request, u User) {
 	if !ok {
 		return
 	}
-	progress, err := s.store.Progress(u.ID)
+	progress, err := s.progress(u)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, usable(b, progress[b.ID]))
+	writeJSON(w, http.StatusOK, progress[b.ID])
 }
 
 func (s *Server) saveProgress(w http.ResponseWriter, r *http.Request, u User) {
@@ -515,6 +555,9 @@ func (s *Server) saveProgress(w http.ResponseWriter, r *http.Request, u User) {
 	if err != nil {
 		fail(w, err)
 		return
+	}
+	if req.Claim { // sent when the user presses play
+		s.event(u, "started playing", "book", b.Title, "position", int(p.Position))
 	}
 	writeJSON(w, http.StatusOK, map[string]int64{"updatedAt": updatedAt})
 }

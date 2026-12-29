@@ -1,11 +1,14 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
+	"mime"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -82,7 +85,7 @@ func newTestServer(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	srv := httptest.NewServer(NewServer(store, lib))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler)))
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
@@ -402,7 +405,7 @@ func TestProbes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(NewServer(store, lib))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler)))
 	defer srv.Close()
 	c := newClient(t, srv.URL)
 
@@ -416,4 +419,309 @@ func TestProbes(t *testing.T) {
 	store.Close() // stands in for broken storage: not ready, but still alive
 	c.do("GET", "/healthz", nil, 503, nil)
 	c.do("GET", "/livez", nil, 200, nil)
+}
+
+func TestDownload(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFiles(t, root, "Zoë.mp3", "Dracula/CD 1/01.mp3", "Dracula/CD 2/01.mp3", "Austen/Emma/1.mp3", "Austen/Emma/2.mp3")
+	lib, err := NewLibrary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lib.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler)))
+	defer srv.Close()
+	c := newClient(t, srv.URL)
+	c.do("POST", "/api/setup", creds("kay", "password1"), 200, nil)
+
+	wants := map[string]struct {
+		file    string
+		entries []string
+	}{
+		"Zoë":     {"Zoë.mp3", nil},
+		"Dracula": {"Dracula.zip", []string{"CD 1/01.mp3", "CD 2/01.mp3"}},
+		"Emma":    {"Emma.zip", []string{"1.mp3", "2.mp3"}},
+	}
+	for _, b := range lib.Books() {
+		want := wants[b.Title]
+		url := "/api/books/" + b.ID + "/download"
+		newClient(t, srv.URL).do("GET", url, nil, 401, nil)
+		res, err := c.http.Get(srv.URL + url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || res.StatusCode != 200 {
+			t.Fatalf("%s: %d %v", b.Title, res.StatusCode, err)
+		}
+		_, params, err := mime.ParseMediaType(res.Header.Get("Content-Disposition"))
+		if err != nil || params["filename"] != want.file {
+			t.Errorf("%s: file name %q, want %q (%v)", b.Title, params["filename"], want.file, err)
+		}
+		if want.entries == nil {
+			if string(body) != "0123456789" {
+				t.Errorf("%s: got %q", b.Title, body)
+			}
+			continue
+		}
+		z, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, f := range z.File {
+			names = append(names, f.Name)
+			r, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if data, err := io.ReadAll(r); err != nil || string(data) != "0123456789" {
+				t.Errorf("%s: %q %v", f.Name, data, err)
+			}
+		}
+		if !slices.Equal(names, want.entries) {
+			t.Errorf("%s: got %v, want %v", b.Title, names, want.entries)
+		}
+	}
+
+	// A file that has disappeared is an error, not a partial ZIP.
+	if err := os.Remove(filepath.Join(root, "Dracula/CD 2/01.mp3")); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range lib.Books() {
+		if b.Title == "Dracula" {
+			c.do("GET", "/api/books/"+b.ID+"/download", nil, 404, nil)
+		}
+	}
+}
+
+func TestSafeFileName(t *testing.T) {
+	t.Parallel()
+	for in, want := range map[string]string{
+		"Emma": "Emma", "2001: A/B?": "2001_ A_B_", "../..": "_", "...": "audiobook", "Zoë": "Zoë",
+	} {
+		if got := safeFileName(in); got != want {
+			t.Errorf("safeFileName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLogs(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFiles(t, root, "Emma/01.mp3", "Emma/02.mp3")
+	lib, err := NewLibrary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var out bytes.Buffer
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.NewTextHandler(&out, nil))))
+	c := newClient(t, srv.URL)
+
+	c.do("GET", "/healthz", nil, 503, nil)
+	c.do("GET", "/healthz", nil, 503, nil)
+	if err := lib.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	c.do("GET", "/healthz", nil, 200, nil)
+	c.do("GET", "/livez", nil, 200, nil)
+	c.do("POST", "/api/setup", creds("kay", "sesame-one"), 200, nil)
+	var bob User
+	c.do("POST", "/api/users", creds("bob\nlevel=ERROR msg=forged", "sesame-two"), 201, &bob)
+	c.do("PUT", fmt.Sprintf("/api/users/%d/password", bob.ID), map[string]string{"password": "sesame-three"}, 204, nil)
+	c.do("DELETE", fmt.Sprintf("/api/users/%d", bob.ID), nil, 204, nil)
+	b := lib.Books()[0]
+	path := "/api/books/" + b.ID
+	c.do("PUT", path+"/progress", save{Progress{TrackID: b.Tracks[0].ID, Position: 7}, "a", true}, 200, nil)
+	c.do("PUT", path+"/progress", save{Progress{TrackID: b.Tracks[0].ID, Position: 8}, "a", false}, 200, nil)
+	c.do("PUT", path+"/progress", save{Progress{TrackID: b.Tracks[0].ID, Position: 9}, "b", false}, 409, nil)
+	c.do("GET", path+"/tracks/"+b.Tracks[0].ID, nil, 200, nil)
+	c.do("GET", path+"/download", nil, 200, nil)
+	c.do("POST", "/api/logout", nil, 204, nil)
+	c.do("POST", "/api/login", creds("kay", "sesame-four"), 403, nil)
+	c.do("POST", "/api/login", creds("sesame-five", "x"), 403, nil)
+	c.do("POST", "/api/login", creds("kay", "sesame-one"), 200, nil)
+	u, _ := http.NewRequest("GET", srv.URL, nil)
+	cookies := c.http.Jar.Cookies(u.URL)
+	srv.Close() // waits until the last request has been logged
+	got := out.String()
+
+	for _, want := range []string{
+		`msg="created the first account" user=kay`, `msg="added a user" user=kay`, `msg="reset a password" user=kay`,
+		`msg="deleted a user" user=kay`, `msg="started playing" user=kay book=Emma position=7`,
+		`msg="downloading a book" user=kay book=Emma`, `msg="signed out" user=kay`, `msg="signed in" user=kay`,
+		`level=WARN msg="wrong username or password" user=kay`, `user=(unknown)`, `status=409`,
+		`reason="this book is now playing on another device"`, `level=INFO msg=ready`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the log lacks %s", want)
+		}
+	}
+	for _, not := range []string{"sesame", "/livez", "/healthz", "/tracks/", "\nlevel=ERROR msg=forged"} {
+		if strings.Contains(got, not) {
+			t.Errorf("the log contains %q", not)
+		}
+	}
+	for what, want := range map[string]int{"not ready": 1, "started playing": 1, "/progress": 1} {
+		if n := strings.Count(got, what); n != want {
+			t.Errorf("%q was logged %d times, want %d", what, n, want)
+		}
+	}
+	if len(cookies) == 0 || strings.Contains(got, cookies[0].Value) {
+		t.Error("no session cookie, or the log contains it")
+	}
+	if t.Failed() {
+		t.Log(got)
+	}
+}
+
+// describeBooks renders groups as "series #number title [files]".
+func describeBooks(files []string, albums map[string]string) []string {
+	var out []string
+	for _, g := range groupFiles(files, func(f string) string { return albums[f] }) {
+		s := fmt.Sprintf("[%s]", strings.Join(g.files, ", "))
+		if g.series != "" {
+			s = fmt.Sprintf("%s #%s %s %s", g.series, g.number, g.title, s)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func TestGroupFiles(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		files  []string
+		albums map[string]string
+		want   []string
+	}{
+		"single-file books": {
+			files: []string{"S/01 - A.m4b", "S/1.5 - B.m4b", "S/Book 2 - C.m4b", "S/03-D.m4b", "S/4. E.m4b"},
+			// The series as the album must not merge the books.
+			albums: map[string]string{"S/01 - A.m4b": "S", "S/1.5 - B.m4b": "S"},
+			want: []string{"S #1 A [S/01 - A.m4b]", "S #1.5 B [S/1.5 - B.m4b]", "S #2 C [S/Book 2 - C.m4b]",
+				"S #3 D [S/03-D.m4b]", "S #4 E [S/4. E.m4b]"},
+		},
+		"multi-file books": {
+			files: []string{"S/1 - A/1 - x.mp3", "S/1 - A/2 - y.mp3", "S/2. B/1 - x.m4b", "S/2. B/2 - y.m4b"},
+			want:  []string{"S #1 A [S/1 - A/1 - x.mp3, S/1 - A/2 - y.mp3]", "S #2 B [S/2. B/1 - x.m4b, S/2. B/2 - y.m4b]"},
+		},
+		"mixed, below an author, with discs": {
+			files: []string{"Au/S/1 - A.mp3", "Au/S/2 - B/CD 1/1.mp3", "Au/S/2 - B/CD 2/1.mp3"},
+			want:  []string{"Au/S #1 A [Au/S/1 - A.mp3]", "Au/S #2 B [Au/S/2 - B/CD 1/1.mp3, Au/S/2 - B/CD 2/1.mp3]"},
+		},
+		"mp3 books with their own albums": {
+			files:  []string{"S/1 - A.mp3", "S/2 - B.mp3"},
+			albums: map[string]string{"S/1 - A.mp3": "A", "S/2 - B.mp3": "B"},
+			want:   []string{"S #1 A [S/1 - A.mp3]", "S #2 B [S/2 - B.mp3]"},
+		},
+		"mp3 chapters sharing an album": {
+			files:  []string{"Emma/1 - x.mp3", "Emma/2 - y.mp3"},
+			albums: map[string]string{"Emma/1 - x.mp3": "Emma", "Emma/2 - y.mp3": "Emma"},
+			want:   []string{"[Emma/1 - x.mp3, Emma/2 - y.mp3]"},
+		},
+		"mp3 chapters without tags":         {files: []string{"Emma/1 - x.mp3", "Emma/2 - y.mp3"}, want: []string{"[Emma/1 - x.mp3, Emma/2 - y.mp3]"}},
+		"first mp3 book of a series":        {files: []string{"S/1 - A.mp3"}, want: []string{"S #1 A [S/1 - A.mp3]"}},
+		"folder named after its only file":  {files: []string{"Emma/1 - Emma.mp3"}, want: []string{"[Emma/1 - Emma.mp3]"}},
+		"a year or title is not a number":   {files: []string{"O/1984.m4b", "O/1949 - Nineteen.m4b", "K/11.22.63.m4b"}, want: []string{"[O/1984.m4b]", "[O/1949 - Nineteen.m4b]", "[K/11.22.63.m4b]"}},
+		"numbers in the root are no series": {files: []string{"1 - A.m4b", "2 - B/1.mp3"}, want: []string{"[1 - A.m4b]", "[2 - B/1.mp3]"}},
+	} {
+		if got := describeBooks(c.files, c.albums); !slices.Equal(got, c.want) {
+			t.Errorf("%s:\n got %q\nwant %q", name, got, c.want)
+		}
+	}
+}
+
+func TestSeriesOrderAndNames(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFiles(t, root, "Aaa.mp3", "S/10 - Ten.m4b", "S/2 - Two/1 - Start.mp3", "S/2 - Two/Chapter 2 - End.mp3",
+		"S/1.5 - Half.m4b", "S/1.5 - Half.jpg", "B/1 - One.m4b")
+	lib, err := NewLibrary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lib.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, b := range lib.Books() {
+		s := b.Series + "|" + b.Number + "|" + b.Title
+		if len(b.Tracks) > 1 {
+			for _, tr := range b.Tracks {
+				s += "|" + tr.Title
+			}
+		}
+		if b.HasCover {
+			s += "|cover"
+		}
+		got = append(got, s)
+	}
+	want := []string{"B|1|One", "S|1.5|Half|cover", "S|2|Two|Start|End", "S|10|Ten", "||Aaa"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestProgressSurvivesRegrouping(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFiles(t, root, "S/1 - A.mp3", "S/2 - B.mp3") // one book with two chapters
+	lib, err := NewLibrary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan := func() []*Book {
+		t.Helper()
+		if err := lib.Scan(); err != nil {
+			t.Fatal(err)
+		}
+		return lib.Books()
+	}
+	books := scan()
+	store, err := OpenStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler)))
+	defer srv.Close()
+	c := newClient(t, srv.URL)
+	c.do("POST", "/api/setup", creds("kay", "password1"), 200, nil)
+	track := books[0].Tracks[1].ID
+	c.do("PUT", "/api/books/"+books[0].ID+"/progress", save{Progress{TrackID: track, Position: 42}, "a", false}, 200, nil)
+
+	writeFiles(t, root, "S/3 - C.m4b") // reveals that these are books of a series
+	if books = scan(); len(books) != 3 {
+		t.Fatalf("got %d books, want 3", len(books))
+	}
+	progress := func(b *Book) (p *Progress) {
+		t.Helper()
+		c.do("GET", "/api/books/"+b.ID+"/progress", nil, 200, &p)
+		return p
+	}
+	if p := progress(books[0]); p != nil {
+		t.Errorf("book 1 has progress %+v", p)
+	}
+	if p := progress(books[1]); p == nil || p.Position != 42 {
+		t.Fatalf("book 2 lost its progress: %+v", p)
+	}
+	c.do("PUT", "/api/books/"+books[1].ID+"/progress", save{Progress{TrackID: track, Position: 50}, "b", false}, 200, nil)
+	if p := progress(books[1]); p == nil || p.Position != 50 {
+		t.Fatalf("new progress not used: %+v", p)
+	}
 }

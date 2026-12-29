@@ -192,50 +192,52 @@ func (s *Store) Users() ([]User, error) {
 }
 
 // DeleteUser removes a non-admin user, along with their sessions and progress.
-func (s *Store) DeleteUser(id int64) error {
-	return mustAffect(s.db.Exec(`DELETE FROM users WHERE id = ? AND is_admin = 0`, id))
+// It returns their username.
+func (s *Store) DeleteUser(id int64) (string, error) {
+	var name string
+	err := s.db.QueryRow(`DELETE FROM users WHERE id = ? AND is_admin = 0 RETURNING username`, id).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return name, err
 }
 
 // ResetPassword sets a non-admin user's password and signs them out everywhere.
-func (s *Store) ResetPassword(id int64, password string) error {
-	return s.setPassword(id, password, `UPDATE users SET password_hash = ? WHERE id = ? AND is_admin = 0`)
+// It returns their username.
+func (s *Store) ResetPassword(id int64, password string) (string, error) {
+	return s.setPassword(id, password, `UPDATE users SET password_hash = ? WHERE id = ? AND is_admin = 0 RETURNING username`)
 }
 
 // ChangeOwnPassword sets the user's password and signs them out everywhere.
 func (s *Store) ChangeOwnPassword(id int64, password string) error {
-	return s.setPassword(id, password, `UPDATE users SET password_hash = ? WHERE id = ?`)
-}
-
-func (s *Store) setPassword(id int64, password, query string) error {
-	hash, err := hashPassword(password)
-	if err != nil {
-		return err
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := mustAffect(tx.Exec(query, hash, id)); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func mustAffect(res sql.Result, err error) error {
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err == nil && n == 0 {
-		return ErrNotFound
-	}
+	_, err := s.setPassword(id, password, `UPDATE users SET password_hash = ? WHERE id = ? RETURNING username`)
 	return err
 }
 
+func (s *Store) setPassword(id int64, password, query string) (string, error) {
+	hash, err := hashPassword(password)
+	if err != nil {
+		return "", err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var name string
+	if err := tx.QueryRow(query, hash, id).Scan(&name); errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	} else if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+		return "", err
+	}
+	return name, tx.Commit()
+}
+
+// Authenticate checks a password. With ErrBadPassword, the returned user says
+// whose password was wrong, and is empty if there is no such user.
 func (s *Store) Authenticate(username, password string) (User, error) {
 	var u User
 	var hash []byte
@@ -248,7 +250,7 @@ func (s *Store) Authenticate(username, password string) (User, error) {
 		return User{}, err
 	}
 	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil || unknown {
-		return User{}, ErrBadPassword
+		return u, ErrBadPassword
 	}
 	return u, nil
 }

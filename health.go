@@ -3,7 +3,6 @@ package main
 import (
 	"errors"
 	"io"
-	"log"
 	"net/http"
 )
 
@@ -25,13 +24,13 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if !s.sick.Swap(true) { // once, not at every probe
-			log.Printf("not ready: %v", err)
+			s.log.Warn("not ready", "reason", err)
 		}
 		probe(w, http.StatusServiceUnavailable, "unavailable\n")
 		return
 	}
 	if s.sick.Swap(false) {
-		log.Print("ready again")
+		s.log.Info("ready")
 	}
 	probe(w, http.StatusOK, "ok\n")
 }
