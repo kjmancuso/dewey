@@ -653,6 +653,14 @@ function markCurrent() {
   });
 }
 
+function loginTable(logins) {
+  if (!logins.length) return h('p', { class: 'muted' }, 'No sign-ins recorded yet.');
+  const when = (ms) => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  return h('table', {},
+    h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, 'Signed in'), h('th', { scope: 'col' }, 'IP address'))),
+    h('tbody', {}, logins.map((l) => h('tr', {}, h('td', {}, when(l.at)), h('td', {}, l.ip)))));
+}
+
 async function usersView() {
   const list = h('div', { class: 'panel' });
   const load = async () => {
@@ -669,9 +677,23 @@ async function usersView() {
         reset.hidden = true;
       });
     reset.hidden = true;
+
+    const history = h('div', { class: 'logins', hidden: true });
+    const showHistory = async (e) => {
+      const button = e.currentTarget;
+      history.hidden = !history.hidden;
+      button.setAttribute('aria-expanded', String(!history.hidden));
+      if (history.hidden) return;
+      try {
+        history.replaceChildren(loginTable(await api('GET', `/users/${u.id}/logins`)));
+      } catch (err) {
+        history.replaceChildren(h('p', { class: 'error' }, err.message));
+      }
+    };
     return h('div', { class: 'user' },
       h('div', {},
         h('span', { class: 'who' }, u.username, u.isAdmin && h('span', { class: 'muted' }, ' (admin)')),
+        h('button', { class: 'quiet', 'aria-expanded': 'false', onclick: showHistory }, 'Sign-in history'),
         !u.isAdmin && h('button', {
           class: 'quiet',
           onclick: () => {
@@ -691,7 +713,8 @@ async function usersView() {
             }
           },
         }, 'Delete')),
-      !u.isAdmin && reset);
+      !u.isAdmin && reset,
+      history);
   };
 
   await load();

@@ -20,15 +20,16 @@ func main() {
 	libraryDir := flag.String("library", "./audiobooks", "folder containing your audiobooks")
 	dataDir := flag.String("data", "./data", "folder for the database")
 	logLevel := flag.String("log-level", "info", "debug, info, warn or error")
+	proxies := flag.String("trusted-proxies", "", "comma-separated addresses or ranges of proxies whose X-Forwarded-For to believe")
 	flag.Parse()
 
-	if err := run(*addr, *libraryDir, *dataDir, *logLevel); err != nil {
+	if err := run(*addr, *libraryDir, *dataDir, *logLevel, *proxies); err != nil {
 		slog.Error("Dewey stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(addr, libraryDir, dataDir, logLevel string) error {
+func run(addr, libraryDir, dataDir, logLevel, proxyList string) error {
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(logLevel)); err != nil {
 		return fmt.Errorf("log level %q: use debug, info, warn or error", logLevel)
@@ -36,6 +37,10 @@ func run(addr, libraryDir, dataDir, logLevel string) error {
 	handler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})
 	slog.SetDefault(slog.New(handler))
 
+	proxies, err := parseProxies(proxyList)
+	if err != nil {
+		return err
+	}
 	library, err := NewLibrary(libraryDir)
 	if err != nil {
 		return err
@@ -52,7 +57,7 @@ func run(addr, libraryDir, dataDir, logLevel string) error {
 	// No WriteTimeout: a single audio response may legitimately last for hours.
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           NewServer(store, library, slog.Default()),
+		Handler:           NewServer(store, library, slog.Default(), proxies),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(handler, slog.LevelWarn),
@@ -63,7 +68,7 @@ func run(addr, libraryDir, dataDir, logLevel string) error {
 
 	errc := make(chan error, 2)
 	go func() { errc <- srv.ListenAndServe() }()
-	slog.Info("Dewey is starting", "addr", addr, "library", libraryDir, "data", dataDir, "version", version, "log_level", level)
+	slog.Info("Dewey is starting", "addr", addr, "library", libraryDir, "data", dataDir, "version", version, "log_level", level, "trusted_proxies", proxyList)
 	if hasUsers, err := store.HasUsers(); err != nil {
 		return err
 	} else if !hasUsers {

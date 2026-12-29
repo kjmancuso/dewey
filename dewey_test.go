@@ -12,12 +12,14 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type client struct {
@@ -86,7 +88,7 @@ func newTestServer(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler)))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil))
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
@@ -132,6 +134,7 @@ func TestAccounts(t *testing.T) {
 		c.who.do("POST", "/api/users", creds("x", "password3"), c.want, nil)
 		c.who.do("DELETE", adminPath, nil, c.want, nil)
 		c.who.do("PUT", adminPath+"/password", map[string]string{"password": "password3"}, c.want, nil)
+		c.who.do("GET", adminPath+"/logins", nil, c.want, nil)
 		c.who.do("POST", "/api/scan", nil, c.want, nil)
 	}
 	anon.do("GET", "/api/books", nil, 401, nil)
@@ -408,7 +411,7 @@ func TestProbes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler)))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil))
 	defer srv.Close()
 	c := newClient(t, srv.URL)
 
@@ -440,7 +443,7 @@ func TestDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler)))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil))
 	defer srv.Close()
 	c := newClient(t, srv.URL)
 	c.do("POST", "/api/setup", creds("kay", "password1"), 200, nil)
@@ -532,7 +535,7 @@ func TestLogs(t *testing.T) {
 	}
 	defer store.Close()
 	var out bytes.Buffer
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.NewTextHandler(&out, nil))))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.NewTextHandler(&out, nil)), nil))
 	c := newClient(t, srv.URL)
 
 	c.do("GET", "/healthz", nil, 503, nil)
@@ -701,7 +704,7 @@ func TestProgressSurvivesRegrouping(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler)))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil))
 	defer srv.Close()
 	c := newClient(t, srv.URL)
 	c.do("POST", "/api/setup", creds("kay", "password1"), 200, nil)
@@ -752,5 +755,97 @@ func TestDescribeBuild(t *testing.T) {
 		if got := describeBuild(&debug.BuildInfo{Main: debug.Module{Version: c.main}, Settings: c.settings}); got != c.want {
 			t.Errorf("%q: got %q, want %q", c.main, got, c.want)
 		}
+	}
+}
+
+func TestLoginHistory(t *testing.T) {
+	t.Parallel()
+	lib, err := NewLibrary(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil))
+	defer srv.Close()
+	admin, bob := newClient(t, srv.URL), newClient(t, srv.URL)
+	var kay, b User
+	admin.do("POST", "/api/setup", creds("kay", "password1"), 200, &kay)
+	admin.do("POST", "/api/users", creds("bob", "password2"), 201, &b)
+	history := func(id int64) (logins []Login) {
+		t.Helper()
+		admin.do("GET", fmt.Sprintf("/api/users/%d/logins", id), nil, 200, &logins)
+		return logins
+	}
+	if got := history(b.ID); len(got) != 0 {
+		t.Fatalf("bob has never signed in, but has %v", got)
+	}
+	bob.do("POST", "/api/login", creds("bob", "wrong-password"), 403, nil)
+	bob.do("POST", "/api/login", creds("bob", "password2"), 200, nil)
+	bob.do("PUT", "/api/password", map[string]string{"current": "password2", "new": "password3"}, 200, nil) // not a sign-in
+	if got := history(b.ID); len(got) != 1 || got[0].IP != "127.0.0.1" || time.Since(time.UnixMilli(got[0].At)) > time.Minute {
+		t.Fatalf("bob: got %v", got)
+	}
+	if got := history(kay.ID); len(got) != 1 {
+		t.Fatalf("kay: got %v", got)
+	}
+
+	for i := range maxLogins + 5 {
+		if err := store.RecordLogin(b.ID, fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := history(b.ID); len(got) != maxLogins || got[0].IP != fmt.Sprint(maxLogins+4) {
+		t.Fatalf("got %d sign-ins, newest %v", len(got), got[0])
+	}
+	if got := history(kay.ID); len(got) != 1 {
+		t.Fatalf("limiting bob's history changed kay's: %v", got)
+	}
+
+	path := fmt.Sprintf("/api/users/%d", b.ID)
+	admin.do("DELETE", path, nil, 204, nil)
+	admin.do("GET", path+"/logins", nil, 404, nil)
+	var left int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM logins WHERE user_id = ?`, b.ID).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("%d sign-ins left after deleting the user (%v)", left, err)
+	}
+}
+
+func TestClientIP(t *testing.T) {
+	t.Parallel()
+	proxies, err := parseProxies("10.0.0.0/8, 192.168.1.2,fd00::/8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		proxies   []netip.Prefix
+		remote    string
+		forwarded []string
+		want      string
+	}{
+		{nil, "10.1.1.1:5", []string{"203.0.113.9"}, "10.1.1.1"},
+		{proxies, "10.1.1.1:5", []string{"203.0.113.9"}, "203.0.113.9"},
+		{proxies, "[::ffff:10.1.1.1]:5", []string{"203.0.113.9"}, "203.0.113.9"},
+		{proxies, "192.168.1.2:5", []string{"2001:db8::1"}, "2001:db8::1"},
+		{proxies, "192.168.1.3:5", []string{"203.0.113.9"}, "192.168.1.3"},         // not a proxy
+		{proxies, "10.1.1.1:5", []string{"1.1.1.1, 203.0.113.9"}, "203.0.113.9"},   // first one made up
+		{proxies, "10.1.1.1:5", []string{"1.1.1.1", "203.0.113.9"}, "203.0.113.9"}, // likewise, as two headers
+		{proxies, "10.1.1.1:5", []string{"203.0.113.9, <script>"}, "10.1.1.1"},     // not an address
+		{proxies, "10.1.1.1:5", nil, "10.1.1.1"},
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = c.remote
+		for _, f := range c.forwarded {
+			r.Header.Add("X-Forwarded-For", f)
+		}
+		if got := (&Server{proxies: c.proxies}).clientIP(r); got != c.want {
+			t.Errorf("%s forwarding %q: got %s, want %s", c.remote, c.forwarded, got, c.want)
+		}
+	}
+	if _, err := parseProxies("traefik"); err == nil {
+		t.Error("accepted a host name")
 	}
 }

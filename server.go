@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/netip"
 	"os"
 	"path"
 	"strconv"
@@ -29,13 +30,14 @@ type Server struct {
 	store   *Store
 	library *Library
 	logins  loginLimiter
-	sick    atomic.Bool // the last health check failed
+	proxies []netip.Prefix // whose X-Forwarded-For to believe
+	sick    atomic.Bool    // the last health check failed
 }
 
 type userHandler func(w http.ResponseWriter, r *http.Request, u User)
 
-func NewServer(store *Store, library *Library, logger *slog.Logger) http.Handler {
-	s := &Server{log: logger, store: store, library: library}
+func NewServer(store *Store, library *Library, logger *slog.Logger, proxies []netip.Prefix) http.Handler {
+	s := &Server{log: logger, proxies: proxies, store: store, library: library}
 	mux := http.NewServeMux()
 
 	static, err := fs.Sub(webFiles, "web")
@@ -69,6 +71,7 @@ func NewServer(store *Store, library *Library, logger *slog.Logger) http.Handler
 	mux.HandleFunc("GET /api/users", s.admin(s.listUsers))
 	mux.HandleFunc("POST /api/users", s.admin(s.createUser))
 	mux.HandleFunc("DELETE /api/users/{id}", s.admin(s.deleteUser))
+	mux.HandleFunc("GET /api/users/{id}/logins", s.admin(s.listLogins))
 	mux.HandleFunc("PUT /api/users/{id}/password", s.admin(s.resetPassword))
 
 	// Rejects cross-site state-changing requests (CSRF).
@@ -178,6 +181,15 @@ func (s *Server) admin(next userHandler) http.HandlerFunc {
 	})
 }
 
+// signIn records the sign-in in the user's history and starts a session.
+func (s *Server) signIn(w http.ResponseWriter, r *http.Request, u User) {
+	if err := s.store.RecordLogin(u.ID, s.clientIP(r)); err != nil {
+		fail(w, err)
+		return
+	}
+	s.startSession(w, r, u)
+}
+
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, u User) {
 	noteUser(w, u)
 	token, err := s.store.CreateSession(u.ID)
@@ -244,8 +256,8 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	s.event(u, "created the first account", "ip", clientIP(r))
-	s.startSession(w, r, u)
+	s.event(u, "created the first account", "ip", s.clientIP(r))
+	s.signIn(w, r, u)
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
@@ -255,15 +267,15 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	u, ok := s.checkPassword(w, r, strings.TrimSpace(c.Username), c.Password)
 	if ok {
-		s.event(u, "signed in", "ip", clientIP(r))
-		s.startSession(w, r, u)
+		s.event(u, "signed in", "ip", s.clientIP(r))
+		s.signIn(w, r, u)
 	}
 }
 
 // checkPassword verifies a password subject to rate limiting, and writes the
 // error response itself when it fails.
 func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, username, password string) (User, bool) {
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	key := ip + "|" + strings.ToLower(username)
 	if !s.logins.attempt(key) {
 		s.log.Warn("password check blocked after too many attempts", "ip", ip)
@@ -329,6 +341,20 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, _ User) {
 		return
 	}
 	writeJSON(w, http.StatusOK, users)
+}
+
+func (s *Server) listLogins(w http.ResponseWriter, r *http.Request, _ User) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		fail(w, ErrNotFound)
+		return
+	}
+	logins, err := s.store.Logins(id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, logins)
 }
 
 func (s *Server) createUser(w http.ResponseWriter, r *http.Request, admin User) {

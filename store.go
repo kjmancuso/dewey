@@ -19,6 +19,9 @@ import (
 
 const sessionLifetime = 90 * 24 * time.Hour
 
+// maxLogins is how many sign-ins are remembered for each user.
+const maxLogins = 500
+
 var (
 	ErrNotFound    = errors.New("not found")
 	ErrNameTaken   = errors.New("that username is already taken")
@@ -51,7 +54,14 @@ CREATE TABLE IF NOT EXISTS progress (
 	updated_at INTEGER NOT NULL,
 	client     TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (user_id, book_id)
-);`
+);
+CREATE TABLE IF NOT EXISTS logins (
+	id      INTEGER PRIMARY KEY AUTOINCREMENT,
+	user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	at      INTEGER NOT NULL,
+	ip      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS logins_user ON logins(user_id, id);`
 
 type User struct {
 	ID       int64  `json:"id"`
@@ -271,6 +281,53 @@ func (s *Store) CreateSession(userID int64) (string, error) {
 	_, err := s.db.Exec(`INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)`,
 		hashToken(token), userID, now.Add(sessionLifetime).Unix())
 	return token, err
+}
+
+// Login is one successful sign-in.
+type Login struct {
+	At int64  `json:"at"` // Unix time in milliseconds
+	IP string `json:"ip"`
+}
+
+func (s *Store) RecordLogin(userID int64, ip string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO logins (user_id, at, ip) VALUES (?, ?, ?)`,
+		userID, time.Now().UnixMilli(), ip); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM logins WHERE user_id = ?1 AND id NOT IN
+		(SELECT id FROM logins WHERE user_id = ?1 ORDER BY id DESC LIMIT ?2)`, userID, maxLogins); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Logins returns a user's sign-ins, newest first.
+func (s *Store) Logins(userID int64) ([]Login, error) {
+	var exists bool
+	if err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM users WHERE id = ?)`, userID).Scan(&exists); err != nil {
+		return nil, err
+	} else if !exists {
+		return nil, ErrNotFound
+	}
+	rows, err := s.db.Query(`SELECT at, ip FROM logins WHERE user_id = ? ORDER BY id DESC`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	logins := []Login{}
+	for rows.Next() {
+		var l Login
+		if err := rows.Scan(&l.At, &l.IP); err != nil {
+			return nil, err
+		}
+		logins = append(logins, l)
+	}
+	return logins, rows.Err()
 }
 
 func (s *Store) SessionUser(token string) (User, error) {

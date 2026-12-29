@@ -16,10 +16,17 @@ Create it before exposing the server to anyone else.
 | `-library` | `./audiobooks`   | Folder containing your audiobooks (only ever read)     |
 | `-data`    | `./data`         | Folder for the database (users, sessions and progress) |
 | `-addr`    | `127.0.0.1:8080` | Use `:8080` to allow phones and other computers        |
+| `-trusted-proxies` | none     | Proxies allowed to say who the client is, see below    |
 | `-log-level` | `info`         | `debug`, `info`, `warn` or `error`                     |
 
 Dewey speaks plain HTTP. Put it behind an HTTPS reverse proxy (one that sets
 `X-Forwarded-Proto`) if it is reachable from outside your home network.
+
+Behind a proxy, every request seems to come from the proxy. To get the real
+addresses in the sign-in history and the log, list the proxy's address or range,
+such as `-trusted-proxies=10.0.0.0/8`. Dewey then uses the last address in the
+`X-Forwarded-For` header from those machines. Anyone in the range can pretend to
+have another address, so don't include the network your users are on.
 
 ## Container image
 
@@ -62,7 +69,8 @@ spec:
       containers:
         - name: dewey
           image: ghcr.io/kjmancuso/dewey:latest
-          args: ["-addr=:8080", "-library=/audiobooks", "-data=/data"]
+          args: ["-addr=:8080", "-library=/audiobooks", "-data=/data",
+                 "-trusted-proxies=10.0.0.0/8"]  # the range of your ingress pods
           ports:
             - name: http
               containerPort: 8080
@@ -94,8 +102,8 @@ The audiobooks volume can be either.
 Dewey logs to standard error, so `kubectl logs` shows it: one line per request,
 plus a line for each sign-in, account change, library scan, download and press of
 play. Lines include usernames, book titles and network addresses, but never
-passwords or session tokens. Behind a proxy, `forwarded_for` holds the address
-the proxy reported.
+passwords or session tokens. `ip` is the proxy's address unless it is one of the
+`-trusted-proxies`; `forwarded_for` is what the request claimed.
 
 Health checks, audio, covers and position saves come every few seconds, so they
 only appear at the `debug` level (`-log-level=debug`) unless they fail.
@@ -158,7 +166,12 @@ pauses the first one, so an old tab can't overwrite newer progress.
 ## Users
 
 The admin can create and delete users and change their passwords. Everyone can
-change their own password. Deleting a user deletes their progress.
+change their own password. Deleting a user deletes their progress and sign-in
+history.
+
+**Sign-in history** on the Users page shows the admin when each user signed in,
+and from which IP address, for their last 500 sign-ins. A sign-in lasts 90 days,
+so this is not a list of visits. Failed attempts are only in the log.
 
 If the admin password is lost, stop Dewey and delete `dewey.db` in the data
 folder to start over; this removes all users and progress.

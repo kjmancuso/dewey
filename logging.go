@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"io"
-	"net"
 	"net/http"
+	"net/netip"
+	"slices"
 	"strings"
 	"time"
 )
@@ -65,7 +67,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		finished := false
 		defer func() {
 			args := []any{"method", r.Method, "path", r.URL.Path, "status", rec.status, "bytes", rec.bytes,
-				"ms", time.Since(start).Milliseconds(), "ip", clientIP(r)}
+				"ms", time.Since(start).Milliseconds(), "ip", s.clientIP(r)}
 			if f := r.Header.Get("X-Forwarded-For"); f != "" { // set by a proxy, or made up by the client
 				args = append(args, "forwarded_for", f[:min(len(f), 200)])
 			}
@@ -95,12 +97,44 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 	})
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+// clientIP returns the address a request came from. Only a trusted proxy is
+// believed about whom it is passing on, as anyone can send X-Forwarded-For. The
+// last address in it is the one the proxy itself saw; any before that were
+// supplied by the client.
+func (s *Server) clientIP(r *http.Request) string {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
-	return host
+	addr := peer.Addr().Unmap()
+	if slices.ContainsFunc(s.proxies, func(p netip.Prefix) bool { return p.Contains(addr) }) {
+		all := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+		if client, err := netip.ParseAddr(strings.TrimSpace(all[len(all)-1])); err == nil {
+			addr = client.Unmap()
+		}
+	}
+	return addr.String()
+}
+
+// parseProxies reads a comma-separated list of addresses and ranges.
+func parseProxies(list string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, s := range strings.Split(list, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			addr, err := netip.ParseAddr(s)
+			if err != nil {
+				return nil, fmt.Errorf("trusted proxy %q: use an address like 10.1.2.3 or a range like 10.0.0.0/8", s)
+			}
+			p = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 // noteUser and noteReason add details to the request's line in the access log.
