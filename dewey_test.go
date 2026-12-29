@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"image/png"
 	"io"
 	"log/slog"
 	"mime"
@@ -847,5 +848,28 @@ func TestClientIP(t *testing.T) {
 	}
 	if _, err := parseProxies("traefik"); err == nil {
 		t.Error("accepted a host name")
+	}
+}
+
+func TestHomeScreenIcon(t *testing.T) {
+	t.Parallel()
+	res, err := http.Get(newTestServer(t) + "/apple-touch-icon.png") // iOS fetches it without signing in
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if ct := res.Header.Get("Content-Type"); res.StatusCode != 200 || ct != "image/png" {
+		t.Fatalf("got %d %s", res.StatusCode, ct)
+	}
+	img, err := png.Decode(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := img.Bounds().Size(); size.X != 180 || size.Y != 180 {
+		t.Errorf("size is %v, want 180x180", size)
+	}
+	// iOS shows transparency as black.
+	if o, ok := img.(interface{ Opaque() bool }); !ok || !o.Opaque() {
+		t.Error("the icon has transparent parts")
 	}
 }
