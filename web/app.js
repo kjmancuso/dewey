@@ -794,11 +794,27 @@ function draw(route) {
   markCurrent();
 }
 
+// Fetched once per page load, so it matches the page that is running.
+let version;
+async function drawVersion() {
+  $('version').hidden = !user || !version;
+  if (!user || version) return;
+  try {
+    ({ version } = await api('GET', '/version'));
+  } catch (err) {
+    console.warn(err); // tried again at the next page
+    return;
+  }
+  $('version').textContent = `Dewey ${version}`;
+  $('version').hidden = !user;
+}
+
 let renders = 0;
 async function render() {
   const id = ++renders; // a newer navigation wins over a slower older one
   const route = location.hash || '#/';
   drawNav(route);
+  drawVersion();
   if (!user) {
     view.replaceChildren(signInView());
     view.querySelector('input').focus();

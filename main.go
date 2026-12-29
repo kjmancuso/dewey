@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime/debug"
 	"syscall"
 	"time"
 )
@@ -64,10 +63,6 @@ func run(addr, libraryDir, dataDir, logLevel string) error {
 
 	errc := make(chan error, 2)
 	go func() { errc <- srv.ListenAndServe() }()
-	version := "unknown"
-	if info, ok := debug.ReadBuildInfo(); ok {
-		version = info.Main.Version
-	}
 	slog.Info("Dewey is starting", "addr", addr, "library", libraryDir, "data", dataDir, "version", version, "log_level", level)
 	if hasUsers, err := store.HasUsers(); err != nil {
 		return err

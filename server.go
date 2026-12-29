@@ -52,6 +52,10 @@ func NewServer(store *Store, library *Library, logger *slog.Logger) http.Handler
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.logout)
 
+	// Only for signed-in users: outsiders needn't know which build this is.
+	mux.HandleFunc("GET /api/version", s.user(func(w http.ResponseWriter, _ *http.Request, _ User) {
+		writeJSON(w, http.StatusOK, map[string]string{"version": version})
+	}))
 	mux.HandleFunc("PUT /api/password", s.user(s.changeOwnPassword))
 	mux.HandleFunc("GET /api/books", s.user(s.listBooks))
 	mux.HandleFunc("GET /api/books/{book}/cover", s.user(s.cover))

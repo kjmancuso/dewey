@@ -14,11 +14,11 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
-  margin: 0; min-height: 100vh; background: var(--bg); color: var(--ink);
+  margin: 0; min-height: 100vh; display: flex; flex-direction: column; background: var(--bg); color: var(--ink);
   font: 1rem/1.5 "Avenir Next", "Segoe UI", Roboto, system-ui, sans-serif;
 }
 /* Keep content, and anything scrolled or tabbed to, clear of the player. */
-body.playing-bar main { padding-bottom: 13rem; }
+body.playing-bar { padding-bottom: 12rem; }
 html:has(.playing-bar) { scroll-padding-bottom: 13rem; }
 a { color: inherit; }
 h1, h2 { line-height: 1.2; margin: 0; text-wrap: balance; }
@@ -62,7 +62,8 @@ label input { color: var(--ink); font-size: 1rem; }
 #nav a.brand { font-size: 1.4rem; font-weight: 700; line-height: 1; margin-left: -.75rem; }
 #nav a[aria-current] { background: #ffffff2e; font-weight: 600; }
 #nav .spacer { flex: 1; }
-main { max-width: 72rem; margin: 0 auto; padding: 2rem 1.5rem 4rem; }
+main { flex: 1; width: 100%; max-width: 72rem; margin: 0 auto; padding: 2rem 1.5rem 3rem; }
+#version { padding: 1rem 1.5rem; text-align: center; font-size: .875rem; color: var(--soft); }
 
 .signin { max-width: 22rem; margin: 12vh auto 0; }
 .stack { display: grid; gap: 1rem; margin-top: 1.5rem; }
@@ -156,6 +157,8 @@ progress::-moz-progress-bar { background: var(--link); }
 #p-mute { padding: 0; width: 2.5rem; display: grid; place-items: center; }
 #p-mute .off, #p-mute.silent .on { display: none; }
 #p-mute.silent .off { display: inline; }
+
+@media (min-width: 56.01rem) { body.playing-bar { padding-bottom: 5rem; } }
 
 #toast {
   position: fixed; left: 50%; top: 1rem; transform: translateX(-50%); max-width: calc(100vw - 2rem);
