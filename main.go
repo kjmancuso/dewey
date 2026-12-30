@@ -26,6 +26,7 @@ func main() {
 	flag.StringVar(&directory.Base, "ldap-base", "", "where LDAP users are, such as ou=people,dc=example,dc=com")
 	flag.StringVar(&directory.BindDN, "ldap-bind-dn", "", "LDAP account that looks users up; its password is read from DEWEY_LDAP_PASSWORD")
 	flag.StringVar(&directory.AdminGroup, "ldap-admin-group", "", "LDAP group whose members are admins")
+	flag.StringVar(&directory.UserGroup, "ldap-user-group", "", "only let members of this LDAP group, and admins, sign in with LDAP")
 	flag.Parse()
 	if directory.URL == "" {
 		directory = nil
@@ -89,7 +90,7 @@ func run(addr, libraryDir, dataDir, logLevel, proxyList string, directory *Direc
 	}
 
 	if directory != nil {
-		slog.Info("checking passwords with LDAP", "url", directory.URL, "base", directory.Base, "admin_group", directory.AdminGroup)
+		slog.Info("checking passwords with LDAP", "url", directory.URL, "base", directory.Base, "admin_group", directory.AdminGroup, "user_group", directory.UserGroup)
 		go directory.KeepSynced(ctx, store, slog.Default())
 	}
 

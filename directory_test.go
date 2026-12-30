@@ -287,6 +287,42 @@ func TestDirectorySync(t *testing.T) {
 	bob.do("GET", "/api/books", nil, 200, nil)
 }
 
+func TestDirectoryUserGroup(t *testing.T) {
+	t.Parallel()
+	d := newDirectoryTest(t)
+	d.dir.UserGroup = "readers"
+	d.fake.set("ann", &fakeUser{password: "ldap-ann", groups: []string{"dewey_admins"}})
+	d.fake.set("joe", &fakeUser{password: "ldap-joe", groups: []string{"jellyfin_users"}})
+	admin, bob, ann, joe := newClient(t, d.url), newClient(t, d.url), newClient(t, d.url), newClient(t, d.url)
+	admin.do("POST", "/api/setup", creds("kay", "dewey-kay"), 200, nil)
+	bob.do("POST", "/api/login", creds("bob", "ldap-bob"), 200, nil) // a member
+	ann.do("POST", "/api/login", creds("ann", "ldap-ann"), 200, nil) // an admin
+
+	// Only someone who knows the password learns that the account has no access.
+	var wrong, denied struct{ Error string }
+	joe.do("POST", "/api/login", creds("joe", "wrong"), 403, &wrong)
+	joe.do("POST", "/api/login", creds("joe", "ldap-joe"), 403, &denied)
+	if !strings.Contains(denied.Error, "access") || strings.Contains(wrong.Error, "access") {
+		t.Fatalf("got %q and %q", wrong.Error, denied.Error)
+	}
+	var users []User
+	admin.do("GET", "/api/users", nil, 200, &users)
+	if len(users) != 3 {
+		t.Fatalf("joe has an account: %+v", users)
+	}
+	// Dewey's own accounts don't need the group.
+	admin.do("POST", "/api/users", creds("joe", "dewey-joe"), 201, nil)
+	joe.do("POST", "/api/login", creds("joe", "dewey-joe"), 200, nil)
+
+	d.sync(t)
+	bob.do("GET", "/api/books", nil, 200, nil)
+	d.fake.set("bob", &fakeUser{password: "ldap-bob"})
+	d.sync(t)
+	bob.do("GET", "/api/books", nil, 401, nil)
+	ann.do("GET", "/api/users", nil, 200, nil)
+	joe.do("GET", "/api/books", nil, 200, nil)
+}
+
 // LLDAP shows accounts without the right group only themselves, without an error.
 func TestDirectoryAccountWithoutAccess(t *testing.T) {
 	t.Parallel()

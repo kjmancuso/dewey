@@ -187,24 +187,29 @@ other servers work if users have `uid` and `memberOf` attributes.
       -ldap-url ldap://lldap:3890 \
       -ldap-base ou=people,dc=example,dc=com \
       -ldap-bind-dn uid=dewey,ou=people,dc=example,dc=com \
-      -ldap-admin-group dewey_admins
+      -ldap-admin-group dewey_admins \
+      -ldap-user-group dewey_users
 
 `-ldap-bind-dn` is an account that Dewey uses to look people up. In LLDAP, put it
-in the `lldap_strict_readonly` group; without it, nobody can sign in with LDAP and
-Dewey logs that the account can't see other users. Passwords cross the network unencrypted
-with `ldap://`, so use `ldaps://` unless both ends are on a network you trust.
+in the `lldap_strict_readonly` group; without it, nobody can sign in with LDAP
+and Dewey logs that the account can't see other users. Passwords cross the
+network unencrypted with `ldap://`, so use `ldaps://` unless both ends are on a
+network you trust.
 
-- **Everyone in the directory can sign in.** Dewey creates their account the
-  first time.
+- **Who can sign in:** members of `-ldap-user-group`, and admins. Without that
+  setting, it is everyone in the directory. Dewey creates their account the first
+  time. Dewey's own accounts don't need the group.
 - **Existing accounts are matched by username** and keep their progress. The old
   password works until the first sign-in with the LDAP one, and never after that.
 - **Admins** are the members of `-ldap-admin-group`.
 - **The admin created during setup is separate.** Its Dewey password always
   works, even when LDAP is down, and it is always an admin. If the directory has
-  a user with the same name, their LDAP password works for it too.
+  a user with the same name who may sign in, their LDAP password works for it
+  too.
 - **Changes in the directory** reach Dewey within 15 minutes: people who were
-  removed are signed out, and admin rights follow the group. Changing a password
-  in LDAP doesn't sign out devices that are already signed in.
+  removed from it, or from the user group, are signed out, and admin rights
+  follow the group. Changing a password in LDAP doesn't sign out devices that
+  are already signed in.
 
 Removing someone from the directory keeps their progress in case they return.
 Delete them in Dewey as well before giving their username to someone else.

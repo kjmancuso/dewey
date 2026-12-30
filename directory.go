@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +23,10 @@ const (
 // neither right nor wrong.
 var ErrDirectory = errors.New("the sign-in directory isn't available")
 
+// ErrNoAccess means the password was right, but the user isn't in a group that
+// may use Dewey.
+var ErrNoAccess = errors.New("not in a group that may use Dewey")
+
 // Directory checks passwords against an LDAP server, such as LLDAP.
 type Directory struct {
 	URL        string // ldap://host:3890 or ldaps://host:6360
@@ -29,13 +34,15 @@ type Directory struct {
 	BindDN     string // the account that searches
 	Password   string
 	AdminGroup string // members are admins; may be empty
+	UserGroup  string // if set, only its members and admins may sign in
 }
 
 // DirectoryUser is a user as the directory describes them.
 type DirectoryUser struct {
-	Username string
-	IsAdmin  bool
-	dn       string
+	Username  string
+	IsAdmin   bool
+	HasAccess bool
+	dn        string
 }
 
 // Validate reports missing or malformed settings.
@@ -89,10 +96,9 @@ func (d *Directory) find(conn *ldap.Conn, username string) (DirectoryUser, error
 	if len(res.Entries) > 1 || uid == "" {
 		return DirectoryUser{}, fmt.Errorf("%w: no single user matches the username", ErrDirectory)
 	}
-	u := DirectoryUser{Username: uid, dn: entry.DN}
-	for _, group := range entry.GetEqualFoldAttributeValues("memberOf") {
-		u.IsAdmin = u.IsAdmin || d.AdminGroup != "" && strings.EqualFold(commonName(group), d.AdminGroup)
-	}
+	groups := entry.GetEqualFoldAttributeValues("memberOf")
+	u := DirectoryUser{Username: uid, dn: entry.DN, IsAdmin: inGroup(groups, d.AdminGroup)}
+	u.HasAccess = d.UserGroup == "" || u.IsAdmin || inGroup(groups, d.UserGroup)
 	return u, nil
 }
 
@@ -120,6 +126,12 @@ func (d *Directory) checkAccess(conn *ldap.Conn) error {
 		ErrDirectory, d.BindDN, d.Base)
 }
 
+func inGroup(groups []string, name string) bool {
+	return name != "" && slices.ContainsFunc(groups, func(g string) bool {
+		return strings.EqualFold(commonName(g), name)
+	})
+}
+
 // commonName returns x from a name like "cn=x,ou=groups,dc=example,dc=com".
 func commonName(name string) string {
 	dn, err := ldap.ParseDN(name)
@@ -134,7 +146,8 @@ func commonName(name string) string {
 }
 
 // Authenticate checks a password. It returns ErrBadPassword if the username or
-// password is wrong, and ErrDirectory if that couldn't be found out.
+// password is wrong, ErrNoAccess if they are right but the user isn't allowed in,
+// and ErrDirectory if that couldn't be found out.
 func (d *Directory) Authenticate(username, password string) (DirectoryUser, error) {
 	if username == "" || password == "" { // LDAP servers may accept an empty password as anonymous
 		return DirectoryUser{}, ErrBadPassword
@@ -155,11 +168,14 @@ func (d *Directory) Authenticate(username, password string) (DirectoryUser, erro
 	} else if err != nil {
 		return DirectoryUser{}, fmt.Errorf("%w: checking a password: %v", ErrDirectory, err)
 	}
+	if !u.HasAccess {
+		return DirectoryUser{}, ErrNoAccess
+	}
 	return u, nil
 }
 
-// Sync applies directory changes to Dewey's users: people who were removed are
-// signed out, and admins follow the admin group.
+// Sync applies directory changes to Dewey's users: people who were removed, from
+// the directory or the user group, are signed out, and admins follow the admin group.
 func (d *Directory) Sync(store *Store, log *slog.Logger) error {
 	users, err := store.Users()
 	if err != nil {
@@ -178,13 +194,13 @@ func (d *Directory) Sync(store *Store, log *slog.Logger) error {
 			continue
 		}
 		found, err := d.find(conn, u.Username)
-		if errors.Is(err, ErrNotFound) {
-			signedOut, err := store.RevokeDirectoryUser(u.ID)
-			if err != nil {
-				return err
+		if errors.Is(err, ErrNotFound) || err == nil && !found.HasAccess {
+			signedOut, revokeErr := store.RevokeDirectoryUser(u.ID)
+			if revokeErr != nil {
+				return revokeErr
 			}
 			if signedOut {
-				log.Warn("signed out a user who is no longer in the directory", "user", u.Username)
+				log.Warn("signed out a user who no longer has access", "user", u.Username, "in_directory", err == nil)
 			}
 			continue
 		} else if err != nil {
@@ -238,7 +254,7 @@ func (s *Server) authenticate(username, password string) (User, error) {
 	switch {
 	case err == nil:
 		return s.store.SaveDirectoryUser(found.Username, found.IsAdmin)
-	case errors.Is(err, ErrBadPassword):
+	case errors.Is(err, ErrBadPassword), errors.Is(err, ErrNoAccess) && localErr == nil:
 		return u, localErr
 	case localErr == nil:
 		s.log.Error("couldn't check the directory, so used Dewey's own password", "err", err)

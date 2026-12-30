@@ -291,6 +291,10 @@ func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, username,
 		s.log.Warn("wrong username or password", "user", cmp.Or(u.Username, "(unknown)"), "ip", ip)
 		writeError(w, http.StatusForbidden, "incorrect username or password")
 		return User{}, false
+	} else if errors.Is(err, ErrNoAccess) {
+		s.log.Warn("signed in to the directory, but isn't in a group that may use Dewey", "user", username, "ip", ip)
+		writeError(w, http.StatusForbidden, "your account doesn't have access to Dewey, ask your admin")
+		return User{}, false
 	} else if errors.Is(err, ErrDirectory) {
 		s.log.Error("couldn't check a password", "err", err, "ip", ip)
 		writeError(w, http.StatusServiceUnavailable, "can't check passwords right now, try again in a few minutes")
