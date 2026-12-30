@@ -32,12 +32,14 @@ type Server struct {
 	logins  loginLimiter
 	proxies []netip.Prefix // whose X-Forwarded-For to believe
 	sick    atomic.Bool    // the last health check failed
+
+	directory *Directory // nil unless LDAP is set up
 }
 
 type userHandler func(w http.ResponseWriter, r *http.Request, u User)
 
-func NewServer(store *Store, library *Library, logger *slog.Logger, proxies []netip.Prefix) http.Handler {
-	s := &Server{log: logger, proxies: proxies, store: store, library: library}
+func NewServer(store *Store, library *Library, logger *slog.Logger, proxies []netip.Prefix, directory *Directory) http.Handler {
+	s := &Server{log: logger, proxies: proxies, store: store, library: library, directory: directory}
 	mux := http.NewServeMux()
 
 	static, err := fs.Sub(webFiles, "web")
@@ -265,7 +267,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &c) {
 		return
 	}
-	u, ok := s.checkPassword(w, r, strings.TrimSpace(c.Username), c.Password)
+	u, ok := s.checkPassword(w, r, strings.TrimSpace(c.Username), c.Password, s.authenticate)
 	if ok {
 		s.event(u, "signed in", "ip", s.clientIP(r))
 		s.signIn(w, r, u)
@@ -274,7 +276,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 
 // checkPassword verifies a password subject to rate limiting, and writes the
 // error response itself when it fails.
-func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, username, password string) (User, bool) {
+func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, username, password string,
+	authenticate func(username, password string) (User, error)) (User, bool) {
 	ip := s.clientIP(r)
 	key := ip + "|" + strings.ToLower(username)
 	if !s.logins.attempt(key) {
@@ -282,11 +285,15 @@ func (s *Server) checkPassword(w http.ResponseWriter, r *http.Request, username,
 		writeError(w, http.StatusTooManyRequests, "too many attempts, try again in a few minutes")
 		return User{}, false
 	}
-	u, err := s.store.Authenticate(username, password)
+	u, err := authenticate(username, password)
 	if errors.Is(err, ErrBadPassword) {
 		// An unknown name isn't logged: it may be a password in the wrong field.
 		s.log.Warn("wrong username or password", "user", cmp.Or(u.Username, "(unknown)"), "ip", ip)
 		writeError(w, http.StatusForbidden, "incorrect username or password")
+		return User{}, false
+	} else if errors.Is(err, ErrDirectory) {
+		s.log.Error("couldn't check a password", "err", err, "ip", ip)
+		writeError(w, http.StatusServiceUnavailable, "can't check passwords right now, try again in a few minutes")
 		return User{}, false
 	} else if err != nil {
 		fail(w, err)
@@ -312,6 +319,10 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) changeOwnPassword(w http.ResponseWriter, r *http.Request, u User) {
+	if u.Directory {
+		writeError(w, http.StatusConflict, "your password can't be changed in Dewey")
+		return
+	}
 	var req struct {
 		Current string `json:"current"`
 		New     string `json:"new"`
@@ -323,7 +334,7 @@ func (s *Server) changeOwnPassword(w http.ResponseWriter, r *http.Request, u Use
 		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
-	if _, ok := s.checkPassword(w, r, u.Username, req.Current); !ok {
+	if _, ok := s.checkPassword(w, r, u.Username, req.Current, s.store.Authenticate); !ok {
 		return
 	}
 	if err := s.store.ChangeOwnPassword(u.ID, req.New); err != nil {
@@ -340,7 +351,19 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request, _ User) {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, users)
+	type item struct {
+		User
+		CanReset bool `json:"canReset"` // whether the admin can set their password
+	}
+	items := []item{}
+	for _, u := range users {
+		canReset := !u.IsAdmin
+		if u.Directory {
+			canReset = s.directory == nil
+		}
+		items = append(items, item{u, canReset})
+	}
+	writeJSON(w, http.StatusOK, items)
 }
 
 func (s *Server) listLogins(w http.ResponseWriter, r *http.Request, _ User) {
@@ -405,6 +428,15 @@ func (s *Server) resetPassword(w http.ResponseWriter, r *http.Request, admin Use
 	if err != nil {
 		fail(w, ErrNotFound)
 		return
+	}
+	if s.directory != nil {
+		if managed, err := s.store.IsDirectoryUser(id); err != nil {
+			fail(w, err)
+			return
+		} else if managed {
+			writeError(w, http.StatusConflict, "this user's password can't be changed in Dewey")
+			return
+		}
 	}
 	name, err := s.store.ResetPassword(id, req.Password)
 	if err != nil {

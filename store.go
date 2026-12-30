@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS users (
 	username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
 	password_hash BLOB NOT NULL,
 	is_admin      INTEGER NOT NULL DEFAULT 0,
-	created_at    INTEGER NOT NULL
+	created_at    INTEGER NOT NULL,
+	directory     INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS sessions (
 	token_hash TEXT PRIMARY KEY,
@@ -67,6 +68,8 @@ type User struct {
 	ID       int64  `json:"id"`
 	Username string `json:"username"`
 	IsAdmin  bool   `json:"isAdmin"`
+	// Directory users have their password and admin rights in LDAP, not here.
+	Directory bool `json:"directory"`
 }
 
 // Progress is where a user is within a book: a track, and seconds into it.
@@ -96,7 +99,11 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := addClientColumn(db); err != nil {
+	// Upgrade databases made before these columns existed.
+	if err := errors.Join(
+		addColumn(db, "progress", "client", "TEXT NOT NULL DEFAULT ''"),
+		addColumn(db, "users", "directory", "INTEGER NOT NULL DEFAULT 0"),
+	); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -108,14 +115,14 @@ func OpenStore(path string) (*Store, error) {
 	return &Store{db: db, dir: filepath.Dir(path), dummyHash: dummy}, nil
 }
 
-// addClientColumn upgrades databases made before progress recorded its device.
-func addClientColumn(db *sql.DB) error {
+// addColumn adds a column unless the table already has it.
+func addColumn(db *sql.DB, table, column, definition string) error {
 	var exists bool
-	err := db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_table_info('progress') WHERE name = 'client')`).Scan(&exists)
+	err := db.QueryRow(`SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name = ?)`, table, column).Scan(&exists)
 	if err != nil || exists {
 		return err
 	}
-	_, err = db.Exec(`ALTER TABLE progress ADD COLUMN client TEXT NOT NULL DEFAULT ''`)
+	_, err = db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition)
 	return err
 }
 
@@ -185,7 +192,7 @@ func (s *Store) CreateUser(username, password string) (User, error) {
 }
 
 func (s *Store) Users() ([]User, error) {
-	rows, err := s.db.Query(`SELECT id, username, is_admin FROM users ORDER BY is_admin DESC, username`)
+	rows, err := s.db.Query(`SELECT id, username, is_admin, directory FROM users ORDER BY is_admin DESC, username`)
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +200,7 @@ func (s *Store) Users() ([]User, error) {
 	users := []User{}
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Username, &u.IsAdmin); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.IsAdmin, &u.Directory); err != nil {
 			return nil, err
 		}
 		users = append(users, u)
@@ -213,9 +220,58 @@ func (s *Store) DeleteUser(id int64) (string, error) {
 }
 
 // ResetPassword sets a non-admin user's password and signs them out everywhere.
-// It returns their username.
+// It returns their username. A directory user becomes an ordinary one, so only
+// use it on them when there is no directory any more.
 func (s *Store) ResetPassword(id int64, password string) (string, error) {
-	return s.setPassword(id, password, `UPDATE users SET password_hash = ? WHERE id = ? AND is_admin = 0 RETURNING username`)
+	return s.setPassword(id, password, `UPDATE users SET password_hash = ?, directory = 0, is_admin = 0
+		WHERE id = ? AND (is_admin = 0 OR directory = 1) RETURNING username`)
+}
+
+// SaveDirectoryUser records that the directory vouched for a user, creating
+// them if needed. An existing user keeps their progress, but from now on only
+// their directory password works. Dewey's own admin is left as it is.
+func (s *Store) SaveDirectoryUser(username string, admin bool) (User, error) {
+	_, err := s.db.Exec(`INSERT INTO users (username, password_hash, is_admin, created_at, directory)
+		VALUES (?, x'', ?, ?, 1)
+		ON CONFLICT (username) DO UPDATE SET password_hash = x'', is_admin = excluded.is_admin, directory = 1
+		WHERE users.directory = 1 OR users.is_admin = 0`, username, admin, time.Now().Unix())
+	if err != nil {
+		return User{}, err
+	}
+	var u User
+	err = s.db.QueryRow(`SELECT id, username, is_admin, directory FROM users WHERE username = ?`, username).
+		Scan(&u.ID, &u.Username, &u.IsAdmin, &u.Directory)
+	return u, err
+}
+
+// SetDirectoryAdmin changes whether a directory user is an admin.
+func (s *Store) SetDirectoryAdmin(id int64, admin bool) error {
+	_, err := s.db.Exec(`UPDATE users SET is_admin = ? WHERE id = ? AND directory = 1`, admin, id)
+	return err
+}
+
+// RevokeDirectoryUser signs a directory user out everywhere and takes away any
+// admin rights, but keeps their progress. It reports whether they were signed in.
+func (s *Store) RevokeDirectoryUser(id int64) (bool, error) {
+	if err := s.SetDirectoryAdmin(id, false); err != nil {
+		return false, err
+	}
+	res, err := s.db.Exec(`DELETE FROM sessions WHERE user_id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// IsDirectoryUser reports whether a user's password is in the directory.
+func (s *Store) IsDirectoryUser(id int64) (bool, error) {
+	var directory bool
+	err := s.db.QueryRow(`SELECT directory FROM users WHERE id = ?`, id).Scan(&directory)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	return directory, err
 }
 
 // ChangeOwnPassword sets the user's password and signs them out everywhere.
@@ -246,20 +302,22 @@ func (s *Store) setPassword(id int64, password, query string) (string, error) {
 	return name, tx.Commit()
 }
 
-// Authenticate checks a password. With ErrBadPassword, the returned user says
+// Authenticate checks a password kept here, so it is always wrong for directory
+// users. With ErrBadPassword, the returned user says
 // whose password was wrong, and is empty if there is no such user.
 func (s *Store) Authenticate(username, password string) (User, error) {
 	var u User
 	var hash []byte
-	err := s.db.QueryRow(`SELECT id, username, is_admin, password_hash FROM users WHERE username = ?`, username).
-		Scan(&u.ID, &u.Username, &u.IsAdmin, &hash)
-	unknown := errors.Is(err, sql.ErrNoRows)
-	if unknown {
-		hash = s.dummyHash // spend the same time, so usernames can't be probed
-	} else if err != nil {
+	err := s.db.QueryRow(`SELECT id, username, is_admin, directory, password_hash FROM users WHERE username = ?`, username).
+		Scan(&u.ID, &u.Username, &u.IsAdmin, &u.Directory, &hash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return User{}, err
 	}
-	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil || unknown {
+	noPassword := err != nil || u.Directory
+	if noPassword {
+		hash = s.dummyHash // spend the same time, so usernames can't be probed
+	}
+	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil || noPassword {
 		return u, ErrBadPassword
 	}
 	return u, nil
@@ -332,9 +390,9 @@ func (s *Store) Logins(userID int64) ([]Login, error) {
 
 func (s *Store) SessionUser(token string) (User, error) {
 	var u User
-	err := s.db.QueryRow(`SELECT u.id, u.username, u.is_admin FROM sessions s
+	err := s.db.QueryRow(`SELECT u.id, u.username, u.is_admin, u.directory FROM sessions s
 		JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?`,
-		hashToken(token), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.IsAdmin)
+		hashToken(token), time.Now().Unix()).Scan(&u.ID, &u.Username, &u.IsAdmin, &u.Directory)
 	if errors.Is(err, sql.ErrNoRows) {
 		return User{}, ErrNotFound
 	}

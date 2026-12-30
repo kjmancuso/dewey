@@ -21,15 +21,23 @@ func main() {
 	dataDir := flag.String("data", "./data", "folder for the database")
 	logLevel := flag.String("log-level", "info", "debug, info, warn or error")
 	proxies := flag.String("trusted-proxies", "", "comma-separated addresses or ranges of proxies whose X-Forwarded-For to believe")
+	directory := &Directory{Password: os.Getenv("DEWEY_LDAP_PASSWORD")}
+	flag.StringVar(&directory.URL, "ldap-url", "", "LDAP server that checks passwords, such as ldap://lldap:3890")
+	flag.StringVar(&directory.Base, "ldap-base", "", "where LDAP users are, such as ou=people,dc=example,dc=com")
+	flag.StringVar(&directory.BindDN, "ldap-bind-dn", "", "LDAP account that looks users up; its password is read from DEWEY_LDAP_PASSWORD")
+	flag.StringVar(&directory.AdminGroup, "ldap-admin-group", "", "LDAP group whose members are admins")
 	flag.Parse()
+	if directory.URL == "" {
+		directory = nil
+	}
 
-	if err := run(*addr, *libraryDir, *dataDir, *logLevel, *proxies); err != nil {
+	if err := run(*addr, *libraryDir, *dataDir, *logLevel, *proxies, directory); err != nil {
 		slog.Error("Dewey stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(addr, libraryDir, dataDir, logLevel, proxyList string) error {
+func run(addr, libraryDir, dataDir, logLevel, proxyList string, directory *Directory) error {
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(logLevel)); err != nil {
 		return fmt.Errorf("log level %q: use debug, info, warn or error", logLevel)
@@ -40,6 +48,11 @@ func run(addr, libraryDir, dataDir, logLevel, proxyList string) error {
 	proxies, err := parseProxies(proxyList)
 	if err != nil {
 		return err
+	}
+	if directory != nil {
+		if err := directory.Validate(); err != nil {
+			return err
+		}
 	}
 	library, err := NewLibrary(libraryDir)
 	if err != nil {
@@ -57,7 +70,7 @@ func run(addr, libraryDir, dataDir, logLevel, proxyList string) error {
 	// No WriteTimeout: a single audio response may legitimately last for hours.
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           NewServer(store, library, slog.Default(), proxies),
+		Handler:           NewServer(store, library, slog.Default(), proxies, directory),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(handler, slog.LevelWarn),
@@ -73,6 +86,11 @@ func run(addr, libraryDir, dataDir, logLevel, proxyList string) error {
 		return err
 	} else if !hasUsers {
 		slog.Warn("there are no accounts yet: whoever opens Dewey first becomes the admin")
+	}
+
+	if directory != nil {
+		slog.Info("checking passwords with LDAP", "url", directory.URL, "base", directory.Base, "admin_group", directory.AdminGroup)
+		go directory.KeepSynced(ctx, store, slog.Default())
 	}
 
 	// Scanning a big library can take minutes. Doing it while already serving

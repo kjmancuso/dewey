@@ -18,6 +18,7 @@ Create it before exposing the server to anyone else.
 | `-addr`    | `127.0.0.1:8080` | Use `:8080` to allow phones and other computers        |
 | `-trusted-proxies` | none     | Proxies allowed to say who the client is, see below    |
 | `-log-level` | `info`         | `debug`, `info`, `warn` or `error`                     |
+| `-ldap-…`  | none             | Shared accounts, see [LDAP](#ldap)                     |
 
 Dewey speaks plain HTTP. Put it behind an HTTPS reverse proxy (one that sets
 `X-Forwarded-Proto`) if it is reachable from outside your home network.
@@ -175,6 +176,39 @@ so this is not a list of visits. Failed attempts are only in the log.
 
 If the admin password is lost, stop Dewey and delete `dewey.db` in the data
 folder to start over; this removes all users and progress.
+
+## LDAP
+
+Dewey can check passwords against an LDAP server, so that people use the same
+account as in your other apps. It is written for [LLDAP](https://github.com/lldap/lldap);
+other servers work if users have `uid` and `memberOf` attributes.
+
+    DEWEY_LDAP_PASSWORD=... ./dewey \
+      -ldap-url ldap://lldap:3890 \
+      -ldap-base ou=people,dc=example,dc=com \
+      -ldap-bind-dn uid=dewey,ou=people,dc=example,dc=com \
+      -ldap-admin-group dewey_admins
+
+`-ldap-bind-dn` is an account that Dewey uses to look people up. In LLDAP, put it
+in the `lldap_strict_readonly` group. Passwords cross the network unencrypted
+with `ldap://`, so use `ldaps://` unless both ends are on a network you trust.
+
+- **Everyone in the directory can sign in.** Dewey creates their account the
+  first time.
+- **Existing accounts are matched by username** and keep their progress. The old
+  password works until the first sign-in with the LDAP one, and never after that.
+- **Admins** are the members of `-ldap-admin-group`.
+- **The admin created during setup is separate.** Its Dewey password always
+  works, even when LDAP is down, and it is always an admin. If the directory has
+  a user with the same name, their LDAP password works for it too.
+- **Changes in the directory** reach Dewey within 15 minutes: people who were
+  removed are signed out, and admin rights follow the group. Changing a password
+  in LDAP doesn't sign out devices that are already signed in.
+
+Removing someone from the directory keeps their progress in case they return.
+Delete them in Dewey as well before giving their username to someone else.
+
+If you stop using LDAP, the admin can set new passwords for its users in Dewey.
 
 ## License
 

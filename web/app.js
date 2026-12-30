@@ -692,9 +692,10 @@ async function usersView() {
     };
     return h('div', { class: 'user' },
       h('div', {},
-        h('span', { class: 'who' }, u.username, u.isAdmin && h('span', { class: 'muted' }, ' (admin)')),
+        h('span', { class: 'who' }, u.username, u.isAdmin && h('span', { class: 'muted' }, ' (admin)'),
+          u.directory && h('span', { class: 'muted' }, ' (LDAP)')),
         h('button', { class: 'quiet', 'aria-expanded': 'false', onclick: showHistory }, 'Sign-in history'),
-        !u.isAdmin && h('button', {
+        u.canReset && h('button', {
           class: 'quiet',
           onclick: () => {
             reset.hidden = !reset.hidden;
@@ -713,7 +714,7 @@ async function usersView() {
             }
           },
         }, 'Delete')),
-      !u.isAdmin && reset,
+      u.canReset && reset,
       history);
   };
 
@@ -734,6 +735,13 @@ async function usersView() {
 }
 
 function accountView() {
+  if (user.directory) {
+    return [
+      h('div', { class: 'bar' }, h('h1', {}, user.username)),
+      h('div', { class: 'panel' }, h('h2', {}, 'Your password'),
+        h('p', { class: 'muted' }, 'You sign in with your shared account, so its password can\'t be changed here.')),
+    ];
+  }
   return [
     h('div', { class: 'bar' }, h('h1', {}, user.username)),
     h('div', { class: 'panel' }, h('h2', {}, 'Change your password'),

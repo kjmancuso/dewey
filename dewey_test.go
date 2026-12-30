@@ -89,7 +89,7 @@ func newTestServer(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.Close() })
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil, nil))
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
@@ -343,8 +343,9 @@ func TestUpgradesOldDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := strings.Replace(schema, "\tclient     TEXT NOT NULL DEFAULT '',\n", "", 1)
-	if old == schema {
-		t.Fatal("schema has no client column to remove")
+	old = strings.Replace(old, ",\n	directory     INTEGER NOT NULL DEFAULT 0", "", 1)
+	if strings.Contains(old, "client ") || strings.Contains(old, "directory") {
+		t.Fatal("the old schema still has the new columns")
 	}
 	if _, err := db.Exec(old + `;
 		INSERT INTO users (id, username, password_hash, created_at) VALUES (1, 'kay', '', 0);
@@ -412,7 +413,7 @@ func TestProbes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil, nil))
 	defer srv.Close()
 	c := newClient(t, srv.URL)
 
@@ -444,7 +445,7 @@ func TestDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil, nil))
 	defer srv.Close()
 	c := newClient(t, srv.URL)
 	c.do("POST", "/api/setup", creds("kay", "password1"), 200, nil)
@@ -536,7 +537,7 @@ func TestLogs(t *testing.T) {
 	}
 	defer store.Close()
 	var out bytes.Buffer
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.NewTextHandler(&out, nil)), nil))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.NewTextHandler(&out, nil)), nil, nil))
 	c := newClient(t, srv.URL)
 
 	c.do("GET", "/healthz", nil, 503, nil)
@@ -705,7 +706,7 @@ func TestProgressSurvivesRegrouping(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil, nil))
 	defer srv.Close()
 	c := newClient(t, srv.URL)
 	c.do("POST", "/api/setup", creds("kay", "password1"), 200, nil)
@@ -770,7 +771,7 @@ func TestLoginHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil))
+	srv := httptest.NewServer(NewServer(store, lib, slog.New(slog.DiscardHandler), nil, nil))
 	defer srv.Close()
 	admin, bob := newClient(t, srv.URL), newClient(t, srv.URL)
 	var kay, b User
