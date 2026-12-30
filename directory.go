@@ -79,6 +79,9 @@ func (d *Directory) find(conn *ldap.Conn, username string) (DirectoryUser, error
 		return DirectoryUser{}, fmt.Errorf("%w: searching: %v", ErrDirectory, err)
 	}
 	if len(res.Entries) == 0 {
+		if err := d.checkAccess(conn); err != nil {
+			return DirectoryUser{}, err
+		}
 		return DirectoryUser{}, ErrNotFound
 	}
 	entry := res.Entries[0]
@@ -91,6 +94,30 @@ func (d *Directory) find(conn *ldap.Conn, username string) (DirectoryUser, error
 		u.IsAdmin = u.IsAdmin || d.AdminGroup != "" && strings.EqualFold(commonName(group), d.AdminGroup)
 	}
 	return u, nil
+}
+
+// checkAccess returns an error if the searching account can't see anyone else.
+// LLDAP does that to accounts without the right group. It gives no error, so
+// everybody would seem to be missing from the directory.
+func (d *Directory) checkAccess(conn *ldap.Conn) error {
+	res, err := conn.Search(ldap.NewSearchRequest(d.Base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases,
+		2, int(directoryTimeout.Seconds()), false, "(uid=*)", []string{"uid"}, nil))
+	if ldap.IsErrorWithCode(err, ldap.LDAPResultSizeLimitExceeded) {
+		return nil // there are more than two
+	} else if err != nil {
+		return fmt.Errorf("%w: searching: %v", ErrDirectory, err)
+	}
+	self, err := ldap.ParseDN(d.BindDN)
+	if err != nil {
+		return err
+	}
+	for _, entry := range res.Entries {
+		if dn, err := ldap.ParseDN(entry.DN); err == nil && !dn.EqualFold(self) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s can't see any other users in %s; it may need permission to search (in LLDAP, the lldap_strict_readonly group)",
+		ErrDirectory, d.BindDN, d.Base)
 }
 
 // commonName returns x from a name like "cn=x,ou=groups,dc=example,dc=com".
@@ -143,6 +170,9 @@ func (d *Directory) Sync(store *Store, log *slog.Logger) error {
 		return err
 	}
 	defer conn.Close()
+	if err := d.checkAccess(conn); err != nil { // before taking anyone for removed
+		return err
+	}
 	for _, u := range users {
 		if !u.Directory {
 			continue

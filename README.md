@@ -190,7 +190,8 @@ other servers work if users have `uid` and `memberOf` attributes.
       -ldap-admin-group dewey_admins
 
 `-ldap-bind-dn` is an account that Dewey uses to look people up. In LLDAP, put it
-in the `lldap_strict_readonly` group. Passwords cross the network unencrypted
+in the `lldap_strict_readonly` group; without it, nobody can sign in with LDAP and
+Dewey logs that the account can't see other users. Passwords cross the network unencrypted
 with `ldap://`, so use `ldaps://` unless both ends are on a network you trust.
 
 - **Everyone in the directory can sign in.** Dewey creates their account the

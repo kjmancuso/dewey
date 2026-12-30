@@ -27,8 +27,9 @@ type fakeUser struct {
 
 // fakeLDAP answers the two requests Dewey makes, the way LLDAP does.
 type fakeLDAP struct {
-	mu    sync.Mutex
-	users map[string]fakeUser
+	mu      sync.Mutex
+	users   map[string]fakeUser
+	limited bool // accounts only see themselves
 }
 
 func (f *fakeLDAP) set(name string, u *fakeUser) {
@@ -98,6 +99,9 @@ func (f *fakeLDAP) serve(conn net.Conn) {
 			filter, _ := ldap.DecompileFilter(op.Children[6])
 			for name, u := range f.users {
 				if bound != "dewey" || !strings.EqualFold(filter, "(uid="+ldap.EscapeFilter(name)+")") && filter != "(uid=*)" {
+					continue
+				}
+				if f.limited && name != bound {
 					continue
 				}
 				entry := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ldap.ApplicationSearchResultEntry, nil, "")
@@ -281,6 +285,26 @@ func TestDirectorySync(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	bob.do("GET", "/api/books", nil, 200, nil)
+}
+
+// LLDAP shows accounts without the right group only themselves, without an error.
+func TestDirectoryAccountWithoutAccess(t *testing.T) {
+	t.Parallel()
+	d := newDirectoryTest(t)
+	admin, bob := newClient(t, d.url), newClient(t, d.url)
+	admin.do("POST", "/api/setup", creds("kay", "dewey-kay"), 200, nil)
+	bob.do("POST", "/api/login", creds("bob", "ldap-bob"), 200, nil)
+
+	d.fake.mu.Lock()
+	d.fake.limited = true
+	d.fake.mu.Unlock()
+	err := d.dir.Sync(d.store, slog.New(slog.DiscardHandler))
+	if err == nil || !strings.Contains(err.Error(), "lldap_strict_readonly") {
+		t.Fatalf("got %v", err)
+	}
+	bob.do("GET", "/api/books", nil, 200, nil) // not taken for removed
+	newClient(t, d.url).do("POST", "/api/login", creds("bob", "ldap-bob"), 503, nil)
+	admin.do("POST", "/api/login", creds("kay", "dewey-kay"), 200, nil)
 }
 
 func TestLeavingTheDirectory(t *testing.T) {
