@@ -132,7 +132,8 @@ func (l *Library) Scan() error {
 	images := map[string]string{} // by folder, and by path without extension
 	err := filepath.WalkDir(l.root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if p == l.root {
+			// Skipping what an outage hides would drop those books from the list.
+			if p == l.root || isStale(err) {
 				return err
 			}
 			slog.Warn("scan: skipping what can't be read", "path", p, "err", err)
@@ -192,6 +193,12 @@ func (l *Library) Scan() error {
 		}
 	}
 	slices.SortFunc(books, compareBooks)
+
+	// If the library went away while tags were being read, titles and grouping
+	// are wrong. Keep the previous list.
+	if err := l.Check(); err != nil {
+		return err
+	}
 
 	l.mu.Lock()
 	l.books, l.byID, l.byTrack = books, byID, byTrack

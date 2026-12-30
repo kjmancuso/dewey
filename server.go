@@ -113,6 +113,9 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "not found")
 	case errors.Is(err, ErrNameTaken), errors.Is(err, ErrSetupDone), errors.Is(err, ErrOtherDevice):
 		writeError(w, http.StatusConflict, err.Error())
+	case isStale(err):
+		writeError(w, http.StatusServiceUnavailable, "the library is unavailable right now, try again in a few minutes")
+		noteReason(w, err.Error()) // for the log only
 	default:
 		writeError(w, http.StatusInternalServerError, "something went wrong")
 		noteReason(w, err.Error()) // for the log only

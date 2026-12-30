@@ -21,6 +21,7 @@ func main() {
 	dataDir := flag.String("data", "./data", "folder for the database")
 	logLevel := flag.String("log-level", "info", "debug, info, warn or error")
 	proxies := flag.String("trusted-proxies", "", "comma-separated addresses or ranges of proxies whose X-Forwarded-For to believe")
+	replacePod := flag.Bool("replace-stale-pod", false, "on Kubernetes, delete Dewey's own pod if the library needs mounting again")
 	directory := &Directory{Password: os.Getenv("DEWEY_LDAP_PASSWORD")}
 	flag.StringVar(&directory.URL, "ldap-url", "", "LDAP server that checks passwords, such as ldap://lldap:3890")
 	flag.StringVar(&directory.Base, "ldap-base", "", "where LDAP users are, such as ou=people,dc=example,dc=com")
@@ -32,13 +33,13 @@ func main() {
 		directory = nil
 	}
 
-	if err := run(*addr, *libraryDir, *dataDir, *logLevel, *proxies, directory); err != nil {
+	if err := run(*addr, *libraryDir, *dataDir, *logLevel, *proxies, directory, *replacePod); err != nil {
 		slog.Error("Dewey stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(addr, libraryDir, dataDir, logLevel, proxyList string, directory *Directory) error {
+func run(addr, libraryDir, dataDir, logLevel, proxyList string, directory *Directory, replacePod bool) error {
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(logLevel)); err != nil {
 		return fmt.Errorf("log level %q: use debug, info, warn or error", logLevel)
@@ -54,6 +55,14 @@ func run(addr, libraryDir, dataDir, logLevel, proxyList string, directory *Direc
 		if err := directory.Validate(); err != nil {
 			return err
 		}
+	}
+	var replace func(context.Context) error
+	if replacePod {
+		p, err := currentPod()
+		if err != nil {
+			return err
+		}
+		replace = p.Delete
 	}
 	library, err := NewLibrary(libraryDir)
 	if err != nil {
@@ -97,9 +106,15 @@ func run(addr, libraryDir, dataDir, logLevel, proxyList string, directory *Direc
 	// Scanning a big library can take minutes. Doing it while already serving
 	// keeps liveness probes from restarting Dewey halfway through.
 	go func() {
-		if err := library.Scan(); err != nil {
+		w := &watcher{check: library.Check, scan: library.Scan, replace: replace, grace: staleGrace}
+		if err := library.Scan(); isStale(err) {
+			slog.Error("couldn't scan the library, will try again", "err", err)
+			w.down = true // scan once it is back
+		} else if err != nil {
 			errc <- err
+			return
 		}
+		w.run(ctx, checkEvery)
 	}()
 
 	select {

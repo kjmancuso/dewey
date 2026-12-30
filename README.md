@@ -18,6 +18,7 @@ Create it before exposing the server to anyone else.
 | `-addr`    | `127.0.0.1:8080` | Use `:8080` to allow phones and other computers        |
 | `-trusted-proxies` | none     | Proxies allowed to say who the client is, see below    |
 | `-log-level` | `info`         | `debug`, `info`, `warn` or `error`                     |
+| `-replace-stale-pod` | off  | Recover from NFS restarts, see [Kubernetes](#kubernetes) |
 | `-ldap-…`  | none             | Shared accounts, see [LDAP](#ldap)                     |
 
 Dewey speaks plain HTTP. Put it behind an HTTPS reverse proxy (one that sets
@@ -97,6 +98,42 @@ spec:
 
 Keep the data volume on block storage: SQLite is unreliable over NFS and SMB.
 The audiobooks volume can be either.
+
+### When the NFS server restarts
+
+Dewey checks the library every 15 seconds and rescans it after an outage. But a
+restart of the NFS server can leave the mount permanently broken ("stale file
+handle"). Restarting the container doesn't help, because volumes stay mounted as
+long as the pod exists: the pod has to be replaced.
+
+With `-replace-stale-pod`, Dewey deletes its own pod once the library has been
+stale for a minute, and the Deployment starts a new one with a fresh mount. It
+needs permission to do so. Kubernetes can't limit that to a single pod of a
+Deployment, so give Dewey a namespace of its own:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: dewey, namespace: dewey}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: dewey-replace-pod, namespace: dewey}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: dewey-replace-pod, namespace: dewey}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: dewey-replace-pod}
+subjects:
+  - {kind: ServiceAccount, name: dewey, namespace: dewey}
+```
+
+Then set `serviceAccountName: dewey` in the pod's `spec` and add
+`-replace-stale-pod` to `args`. Without the flag, Dewey only logs the problem.
 
 ## Logs
 
