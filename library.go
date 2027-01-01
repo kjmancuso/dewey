@@ -284,7 +284,23 @@ func (l *Library) Cover(b *Book) ([]byte, string, error) {
 	} else if m := l.readTags(b.Tracks[0].rel); m != nil {
 		data = pictureOf(m)
 	}
-	// Trust the bytes, not the type claimed by the file's tags.
+	return checkImage(data)
+}
+
+// TrackCover returns the image embedded in a track, or else the book's cover.
+// Episodes in one folder can each have their own.
+func (l *Library) TrackCover(b *Book, t Track) ([]byte, string, error) {
+	if m := l.readTags(t.rel); m != nil {
+		if data, ctype, err := checkImage(pictureOf(m)); err == nil {
+			return data, ctype, nil
+		}
+	}
+	return l.Cover(b)
+}
+
+// checkImage returns an image with its content type. It trusts the bytes, not
+// the type claimed by the file's tags.
+func checkImage(data []byte) ([]byte, string, error) {
 	ctype := http.DetectContentType(data)
 	if !strings.HasPrefix(ctype, "image/") {
 		return nil, "", errors.New("no usable cover image")

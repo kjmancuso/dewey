@@ -621,6 +621,37 @@ function libraryView() {
   return [h('div', { class: 'bar' }, h('h1', {}, 'Library'), box, toggle, rescan), shelves, none];
 }
 
+// "S01E02" for a file named like "S01E02-03 - Scene 2".
+const episodeOf = (track) => track.title.match(/^S\d+E\d+(?!\d)/i)?.[0].toUpperCase();
+
+// The rows of a book's page. Episodes are grouped, with their art on the left.
+function trackList(b, list) {
+  const row = (e, i) => h('li', {}, h('button', { onclick: () => player.goTo(b, e.index, e.start) },
+    h('span', { class: 'num' }, String(i + 1)),
+    h('span', { class: 'title' }, e.title),
+    e.inFile && h('span', { class: 'num' }, time(e.start))));
+
+  const items = [];
+  let current, rows;
+  list.forEach((e, i) => {
+    const track = b.tracks[e.index];
+    const episode = b.hasCover && episodeOf(track);
+    if (!episode) {
+      items.push(row(e, i));
+    } else if (episode === current) {
+      rows.append(row(e, i));
+    } else {
+      rows = h('ol', { 'aria-label': episode }, row(e, i));
+      const art = h('img', {
+        src: `/api/books/${b.id}/tracks/${track.id}/cover`, alt: '', loading: 'lazy', onerror: () => art.remove(),
+      });
+      items.push(h('li', { class: 'episode' }, h('div', { class: 'art' }, art), rows));
+    }
+    current = episode;
+  });
+  return h('ol', { class: 'tracks' }, items);
+}
+
 function bookView(id) {
   const b = books.find((x) => x.id === id);
   if (!b) return [h('h1', {}, 'Book not found'), h('p', {}, h('a', { href: '#/' }, 'Back to the library'))];
@@ -638,11 +669,7 @@ function bookView(id) {
         b.progress && h('button', { class: 'quiet', onclick: () => player.goTo(b, 0, 0) }, 'Start over'),
         h('a', { class: 'button', href: `/api/books/${b.id}/download`, download: true },
           b.tracks.length > 1 ? 'Download ZIP' : 'Download')),
-      list.length > 1 && h('ol', { class: 'tracks' }, list.map((e, i) =>
-        h('li', {}, h('button', { onclick: () => player.goTo(b, e.index, e.start) },
-          h('span', { class: 'num' }, String(i + 1)),
-          h('span', { class: 'title' }, e.title),
-          e.inFile && h('span', { class: 'num' }, time(e.start))))))))];
+      list.length > 1 && trackList(b, list)))];
 }
 
 function markCurrent() {

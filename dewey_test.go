@@ -874,3 +874,36 @@ func TestHomeScreenIcon(t *testing.T) {
 		t.Error("the icon has transparent parts")
 	}
 }
+
+func TestTrackCover(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFiles(t, root, "Show/S01E01-01 - Scene 1.mp3", "Show/S01E02-01 - Scene 1.mp3", "Show/cover.png")
+	png := func(s string) string { return "\x89PNG\x0D\x0A\x1A\x0A" + s }
+	// An ID3v2.3 tag holding only a picture.
+	frame := "\x00image/png\x00\x03\x00" + png("episode")
+	size := string([]byte{0, 0, 0, byte(len(frame))})
+	tagSize := string([]byte{0, 0, 0, byte(len(frame) + 10)})
+	for name, data := range map[string]string{
+		"S01E02-01 - Scene 1.mp3": "ID3\x03\x00\x00" + tagSize + "APIC" + size + "\x00\x00" + frame,
+		"cover.png":               png("book"),
+	} {
+		if err := os.WriteFile(filepath.Join(root, "Show", name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lib, err := NewLibrary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lib.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	b := lib.Books()[0]
+	for i, want := range []string{png("book"), png("episode")} {
+		data, ctype, err := lib.TrackCover(b, b.Tracks[i])
+		if err != nil || string(data) != want || ctype != "image/png" {
+			t.Errorf("track %d: got %q %q %v, want %q", i, data, ctype, err, want)
+		}
+	}
+}

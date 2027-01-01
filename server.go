@@ -64,6 +64,7 @@ func NewServer(store *Store, library *Library, logger *slog.Logger, proxies []ne
 	mux.HandleFunc("GET /api/books", s.user(s.listBooks))
 	mux.HandleFunc("GET /api/books/{book}/cover", s.user(s.cover))
 	mux.HandleFunc("GET /api/books/{book}/tracks/{track}", s.user(s.audio))
+	mux.HandleFunc("GET /api/books/{book}/tracks/{track}/cover", s.user(s.trackCover))
 	mux.HandleFunc("GET /api/books/{book}/download", s.user(s.download))
 	mux.HandleFunc("GET /api/books/{book}/chapters", s.user(s.chapters))
 	mux.HandleFunc("GET /api/books/{book}/progress", s.user(s.getProgress))
@@ -495,6 +496,24 @@ func (s *Server) cover(w http.ResponseWriter, r *http.Request, _ User) {
 		return
 	}
 	data, ctype, err := s.library.Cover(b)
+	writeCover(w, data, ctype, err)
+}
+
+func (s *Server) trackCover(w http.ResponseWriter, r *http.Request, _ User) {
+	b, ok := s.book(w, r)
+	if !ok {
+		return
+	}
+	t, ok := b.Track(r.PathValue("track"))
+	if !ok {
+		fail(w, ErrNotFound)
+		return
+	}
+	data, ctype, err := s.library.TrackCover(b, t)
+	writeCover(w, data, ctype, err)
+}
+
+func writeCover(w http.ResponseWriter, data []byte, ctype string, err error) {
 	if err != nil {
 		fail(w, ErrNotFound)
 		return

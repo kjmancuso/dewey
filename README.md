@@ -187,6 +187,10 @@ book (`1 - Leviathan Wakes.jpg`) also works. The library is scanned at startup
 and when the admin chooses Rescan. Progress is tied to file paths, so moving or
 renaming a book resets it.
 
+Files named like `S01E02-03 - Scene 2.mp3` are grouped by episode on the book's
+page. Each episode shows the image embedded in its first file, or else the
+book's cover.
+
 Chapters inside `.m4b` and `.m4a` files are listed on the book's page and used by
 the player's previous/next buttons and slider.
 

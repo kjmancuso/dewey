@@ -52,11 +52,12 @@ func (w *recorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 // few seconds, and browsers fetch audio in many pieces. All but the probes are
 // still logged when they fail.
 var quiet = map[string]bool{
-	"GET /":                                true, // the page itself
-	"GET /api/books/{book}/cover":          true,
-	"GET /api/books/{book}/tracks/{track}": true,
-	"GET /api/books/{book}/progress":       true,
-	"PUT /api/books/{book}/progress":       true,
+	"GET /":                                      true, // the page itself
+	"GET /api/books/{book}/cover":                true,
+	"GET /api/books/{book}/tracks/{track}":       true,
+	"GET /api/books/{book}/tracks/{track}/cover": true,
+	"GET /api/books/{book}/progress":             true,
+	"PUT /api/books/{book}/progress":             true,
 }
 
 // logRequests writes one line per request.
