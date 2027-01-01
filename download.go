@@ -40,7 +40,11 @@ func (s *Server) download(w http.ResponseWriter, r *http.Request, u User) {
 			return
 		}
 	}
-	setAttachment(w, safeFileName(b.Title)+".zip")
+	name := b.Title
+	if b.Series != "" && b.Number == "" { // "Season 1" says little on its own
+		name = b.Series + " - " + name
+	}
+	setAttachment(w, safeFileName(name)+".zip")
 	w.Header().Set("Content-Type", "application/zip")
 	if r.Method == http.MethodHead {
 		return

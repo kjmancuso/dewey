@@ -187,9 +187,21 @@ book (`1 - Leviathan Wakes.jpg`) also works. The library is scanned at startup
 and when the admin chooses Rescan. Progress is tied to file paths, so moving or
 renaming a book resets it.
 
-Files named like `S01E02-03 - Scene 2.mp3` are grouped by episode on the book's
-page. Each episode shows the image embedded in its first file, or else the
-book's cover.
+Shows with seasons and episodes work too:
+
+    Audiobooks/
+      Some Show/                         a series
+        Season 01/                       a book
+          S01E01 - Pilot/                an episode
+            S01E01 - Pilot - 01 - Scene 1.mp3
+            S01E01 - Pilot - 02 - Scene 2.mp3
+        Bonus/                           other folders come after the seasons
+          B0 - Outtakes.mp3
+
+Episodes are listed by name on the book's page. The folder for each one is
+optional: files named like `S01E02-03 - Scene 2.mp3` are grouped as well. An
+episode shows the image embedded in its first file, or else one in its folder,
+or else the book's cover.
 
 Chapters inside `.m4b` and `.m4a` files are listed on the book's page and used by
 the player's previous/next buttons and slider.

@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +39,12 @@ var discDir = regexp.MustCompile(`(?i)^(cd|dis[ck]|part)[ _-]*\d+$`)
 type Track struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
-	rel   string // slash-separated path below the library root
+	// For shows: which episode this is part of, like "S01E02", and its name.
+	Episode      string `json:"episode,omitempty"`
+	EpisodeTitle string `json:"episodeTitle,omitempty"`
+
+	rel       string // slash-separated path below the library root
+	coverFile string // image file in the episode's folder, if any
 }
 
 type Book struct {
@@ -53,7 +57,8 @@ type Book struct {
 	Number   string  `json:"number,omitempty"`   // place in the series, like "2" or "1.5"
 	Tracks   []Track `json:"tracks"`
 
-	coverFile string // image file next to the audio, if there is no embedded cover
+	coverFile string  // image file next to the audio, if there is no embedded cover
+	rank      float64 // order within the series
 }
 
 func (b *Book) Track(id string) (Track, bool) {
@@ -216,10 +221,8 @@ func compareBooks(a, b *Book) int {
 		}
 		return 1
 	}
-	na, _ := strconv.ParseFloat(a.Number, 64) // 0 if not in a series
-	nb, _ := strconv.ParseFloat(b.Number, 64)
 	return cmp.Or(
-		naturalCompare(a.Series, b.Series), cmp.Compare(a.SeriesID, b.SeriesID), cmp.Compare(na, nb),
+		naturalCompare(a.Series, b.Series), cmp.Compare(a.SeriesID, b.SeriesID), cmp.Compare(a.rank, b.rank),
 		naturalCompare(a.Title, b.Title), cmp.Compare(a.ID, b.ID))
 }
 
@@ -229,7 +232,14 @@ func (l *Library) newBook(g *group, images map[string]string) *Book {
 	b := &Book{ID: pathID(key)}
 	titles := chapterTitles(files)
 	for i, f := range files {
-		b.Tracks = append(b.Tracks, Track{ID: pathID(f), Title: titles[i], rel: f})
+		t := Track{ID: pathID(f), Title: titles[i], rel: f}
+		if episode, name, title, ok := parseEpisode(f); ok {
+			t.Episode, t.EpisodeTitle, t.Title = episode, name, title
+			if dir := path.Dir(f); dir != key { // not the season's own image
+				t.coverFile = images[dir]
+			}
+		}
+		b.Tracks = append(b.Tracks, t)
 	}
 
 	first := files[0]
@@ -244,7 +254,10 @@ func (l *Library) newBook(g *group, images map[string]string) *Book {
 	if g.series != "" {
 		// The name says more than the tags, which often hold the series instead.
 		b.Series, b.SeriesID = path.Base(g.series), pathID(g.series)
-		b.Number, b.Title = g.number, g.title
+		b.Number, b.rank = g.number, g.rank
+	}
+	if g.title != "" {
+		b.Title = g.title
 	}
 	if b.Title == "" {
 		if dir, _, isM4B := strings.Cut(key, "\x00"); len(files) > 1 && !isM4B {
@@ -257,6 +270,9 @@ func (l *Library) newBook(g *group, images map[string]string) *Book {
 		if len(files) == 1 {
 			b.coverFile = images[strings.TrimSuffix(first, path.Ext(first))] // "1 - Name.jpg"
 		}
+		if b.coverFile == "" && isEpisodeFolder(dir) {
+			b.coverFile = images[key] // the season's own image before the episode's
+		}
 		if b.coverFile == "" && dir != "." {
 			b.coverFile = images[dir]
 			// Where a folder holds several books, a picture with some other name
@@ -267,6 +283,9 @@ func (l *Library) newBook(g *group, images map[string]string) *Book {
 		}
 		if b.coverFile == "" && inDisc(first) {
 			b.coverFile = images[path.Dir(dir)]
+		}
+		if b.coverFile == "" && b.Series != "" && b.Number == "" {
+			b.coverFile = images[g.series] // the show's
 		}
 		b.HasCover = b.coverFile != ""
 	}
@@ -287,12 +306,20 @@ func (l *Library) Cover(b *Book) ([]byte, string, error) {
 	return checkImage(data)
 }
 
-// TrackCover returns the image embedded in a track, or else the book's cover.
+// TrackCover returns the image embedded in a track, or else the one in its
+// episode's folder, or else the book's cover.
 // Episodes in one folder can each have their own.
 func (l *Library) TrackCover(b *Book, t Track) ([]byte, string, error) {
 	if m := l.readTags(t.rel); m != nil {
 		if data, ctype, err := checkImage(pictureOf(m)); err == nil {
 			return data, ctype, nil
+		}
+	}
+	if t.coverFile != "" {
+		if data, err := os.ReadFile(l.abs(t.coverFile)); err == nil {
+			if data, ctype, err := checkImage(data); err == nil {
+				return data, ctype, nil
+			}
 		}
 	}
 	return l.Cover(b)

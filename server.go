@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -581,6 +582,16 @@ func (s *Server) progress(u User) (map[string]*Progress, error) {
 	}
 	for id, p := range moved {
 		if out[id] == nil {
+			// Finishing what used to be a book of its own, like one episode, does
+			// not finish the book it is now part of: continue with what follows.
+			if b, ok := s.library.Book(id); ok && p.Finished {
+				i := slices.IndexFunc(b.Tracks, func(t Track) bool { return t.ID == p.TrackID })
+				if i >= 0 && i+1 < len(b.Tracks) {
+					next := *p
+					next.TrackID, next.Position, next.Duration, next.Finished = b.Tracks[i+1].ID, 0, 0, false
+					p = &next
+				}
+			}
 			out[id] = p
 		}
 	}

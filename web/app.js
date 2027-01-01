@@ -112,6 +112,9 @@ function contents(book) {
     [{ index, title: t.title, start: 0 }]);
 }
 
+// "Season 1" says little on its own, so add the name of the show.
+const fullTitle = (b) => (b.series && !b.number ? `${b.series}, ${b.title}` : b.title);
+
 // Which entry of the contents a position falls in. Seeking can land a hair
 // before the requested time, hence the tolerance.
 function entryAt(list, index, position) {
@@ -341,16 +344,16 @@ const player = {
   describe(title = '') {
     $('player').hidden = !this.book;
     document.body.classList.toggle('playing-bar', !!this.book);
-    document.title = this.book ? `${this.book.title} · Dewey` : 'Dewey';
+    document.title = this.book ? `${fullTitle(this.book)} · Dewey` : 'Dewey';
     if (!this.book) return;
     $('p-book').href = '#/book/' + this.book.id;
-    $('p-title').textContent = this.book.title;
+    $('p-title').textContent = fullTitle(this.book);
     $('p-track').textContent = title;
     if ('mediaSession' in navigator) {
       navigator.mediaSession.metadata = new MediaMetadata({
         title,
         artist: this.book.author,
-        album: this.book.title,
+        album: fullTitle(this.book),
         artwork: this.book.hasCover ? [{ src: coverURL(this.book) }] : [],
       });
     }
@@ -364,7 +367,7 @@ const player = {
     const { start } = list[now];
     if (now !== this.entry) {
       this.entry = now;
-      this.describe(list.length > 1 ? list[now].title : this.book.author);
+      this.describe(list.length > 1 ? [this.track.episode, list[now].title].filter(Boolean).join(' · ') : this.book.author);
       $('p-next').disabled = now + 1 >= list.length;
       markCurrent();
     }
@@ -621,10 +624,8 @@ function libraryView() {
   return [h('div', { class: 'bar' }, h('h1', {}, 'Library'), box, toggle, rescan), shelves, none];
 }
 
-// "S01E02" for a file named like "S01E02-03 - Scene 2".
-const episodeOf = (track) => track.title.match(/^S\d+E\d+(?!\d)/i)?.[0].toUpperCase();
-
-// The rows of a book's page. Episodes are grouped, with their art on the left.
+// The rows of a book's page. Episodes are grouped under their
+// name, with their art on the left.
 function trackList(b, list) {
   const row = (e, i) => h('li', {}, h('button', { onclick: () => player.goTo(b, e.index, e.start) },
     h('span', { class: 'num' }, String(i + 1)),
@@ -635,17 +636,20 @@ function trackList(b, list) {
   let current, rows;
   list.forEach((e, i) => {
     const track = b.tracks[e.index];
-    const episode = b.hasCover && episodeOf(track);
+    const { episode } = track;
     if (!episode) {
       items.push(row(e, i));
     } else if (episode === current) {
       rows.append(row(e, i));
     } else {
-      rows = h('ol', { 'aria-label': episode }, row(e, i));
-      const art = h('img', {
+      const name = [episode, track.episodeTitle].filter(Boolean).join(' · ');
+      rows = h('ol', { 'aria-label': name }, row(e, i));
+      const art = b.hasCover && h('img', {
         src: `/api/books/${b.id}/tracks/${track.id}/cover`, alt: '', loading: 'lazy', onerror: () => art.remove(),
       });
-      items.push(h('li', { class: 'episode' }, h('div', { class: 'art' }, art), rows));
+      items.push(h('li', { class: art ? 'episode' : null },
+        art && h('div', { class: 'art' }, art),
+        h('div', {}, h('h2', {}, name), rows)));
     }
     current = episode;
   });
@@ -660,7 +664,7 @@ function bookView(id) {
   return [h('div', { class: 'detail' },
     cover(b),
     h('div', {},
-      b.series && h('p', { class: 'series' }, `${b.series}, book ${b.number}`),
+      b.series && h('p', { class: 'series' }, b.number ? `${b.series}, book ${b.number}` : b.series),
       h('h1', {}, b.title),
       b.author && h('p', { class: 'muted' }, b.author),
       h('p', {}, progressText(b)),

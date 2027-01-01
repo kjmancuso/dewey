@@ -1,9 +1,11 @@
 package main
 
 import (
+	"math"
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -13,6 +15,76 @@ var bookName = regexp.MustCompile(`(?i)^(?:(?:book|bk|vol|volume)\.?\s*|#)?0*(\d
 
 // Chapter files are named "1 - Name" or "Chapter 1 - Name".
 var chapterName = regexp.MustCompile(`(?i)^(?:(?:chapter|chap|ch|track|part)\.?\s*|#)?\d{1,4}(?:\s*[-–—_:]\s*|\.\s+)(\S.*)$`)
+
+// Folders like "Season 01" hold the episodes of one season of a show.
+var seasonName = regexp.MustCompile(`(?i)^season[ _-]*0*(\d{1,4})$`)
+
+// Episodes are named "S01E02" or "S01E02 - Name", as a folder or a file.
+var episodeName = regexp.MustCompile(`(?i)^(S\d{1,4}E\d{1,4})(?:[\s._:–—-]+(\S.*))?$`)
+
+// What follows "S01E02 - " in a file that repeats the episode's name, as in
+// "Name - 03 - Scene 2".
+var episodeTrack = regexp.MustCompile(`^(\S.*?)\s+[-–—]\s+\d{1,4}\s+[-–—]\s+(\S.*)$`)
+
+// isSeasonFolder reports whether a folder is a season inside a show's folder.
+func isSeasonFolder(dir string) bool {
+	return path.Dir(dir) != "." && seasonName.MatchString(path.Base(dir))
+}
+
+// isEpisodeFolder reports whether a folder is an episode inside another folder.
+func isEpisodeFolder(dir string) bool {
+	return path.Dir(dir) != "." && episodeName.MatchString(path.Base(dir))
+}
+
+// bookDir returns the folder that a file is grouped by: its own, or the one
+// above if it is in a "CD 1" or "S01E02 - Name" folder.
+func bookDir(rel string) string {
+	dir := path.Dir(rel)
+	if inDisc(rel) {
+		dir = path.Dir(dir)
+	}
+	if isEpisodeFolder(dir) {
+		dir = path.Dir(dir)
+	}
+	return dir
+}
+
+// parseEpisode finds which episode a file belongs to, like "S01E02", from its
+// name or its folder's. It also returns the episode's name, if it has one, and
+// the file's own title without either.
+func parseEpisode(rel string) (episode, name, title string, ok bool) {
+	dir := path.Dir(rel)
+	if inDisc(rel) {
+		dir = path.Dir(dir)
+	}
+	title = baseName(rel)
+	if m := episodeName.FindStringSubmatch(path.Base(dir)); m != nil {
+		episode, name = m[1], strings.TrimSpace(m[2])
+	}
+	if m := episodeName.FindStringSubmatch(title); m != nil {
+		episode = m[1]
+		if m[2] != "" {
+			title = m[2]
+		}
+	}
+	if episode == "" {
+		return "", "", "", false
+	}
+	if rest, found := strings.CutPrefix(title, name); found && name != "" {
+		if rest = strings.TrimLeft(rest, " -–—_:"); rest != "" {
+			title = rest
+		}
+	}
+	if m := chapterName.FindStringSubmatch(title); m != nil {
+		title = m[1]
+	} else if m := episodeTrack.FindStringSubmatch(title); m != nil {
+		if name == "" {
+			name = m[1]
+		}
+		title = m[2]
+	}
+	return strings.ToUpper(episode), name, strings.TrimSpace(title), true
+}
 
 // parseBookName splits "02 - Name" into "2" and "Name".
 func parseBookName(s string) (number, title string, ok bool) {
@@ -29,9 +101,10 @@ func isNumbered(s string) bool { return bookName.MatchString(s) }
 type group struct {
 	key    string // identifies the book; its ID is derived from this
 	files  []string
-	series string // folder of the series, if any
-	number string // place in the series
-	title  string // name without the number, for books in a series
+	series string  // folder of the series, if any
+	number string  // place in the series
+	title  string  // name without the number, if known from a folder or file name
+	rank   float64 // order within the series
 }
 
 // inDisc reports whether a file is in a "CD 1"-style folder inside a book.
@@ -48,28 +121,34 @@ func isBookFolder(dir string) bool {
 // groupFiles sorts audio files into books:
 //   - a file directly in the library root is a book of its own
 //   - Series/1 - Name/ is a book in a series, and all files in it are chapters
+//   - Show/Season 1/ is a book in a series, and so is any other folder next to
+//     it, like Show/Bonus/
 //   - Series/1 - Name.m4b is a book in a series; for other types see
 //     holdsNumberedBooks
 //   - any other folder of audio files is one book
 //   - other .m4b files normally hold a whole book, so they are grouped by album
 //     tag, which lets an author folder contain several of them
 //
-// "CD 1"-style folders are merged into their parent. album reads a file's tag.
+// "CD 1"- and "S01E02 - Name"-style folders are merged into their parent. album reads a file's tag.
 func groupFiles(files []string, album func(rel string) string) []*group {
 	var order []string
 	folders := map[string][]string{}
 	hasBookFolders := map[string]bool{}
+	hasSeasons, hasEpisodes := map[string]bool{}, map[string]bool{}
 	for _, f := range files {
-		dir := path.Dir(f)
-		if inDisc(f) {
-			dir = path.Dir(dir)
-		}
+		dir := bookDir(f)
 		if folders[dir] == nil {
 			order = append(order, dir)
 		}
 		folders[dir] = append(folders[dir], f)
 		if isBookFolder(dir) {
 			hasBookFolders[path.Dir(dir)] = true
+		}
+		if isSeasonFolder(dir) {
+			hasSeasons[path.Dir(dir)] = true
+		}
+		if d := path.Dir(f); d != dir && !(inDisc(f) && path.Dir(d) == dir) {
+			hasEpisodes[dir] = true
 		}
 	}
 
@@ -91,6 +170,21 @@ func groupFiles(files []string, album func(rel string) string) []*group {
 				g := add(dir, f)
 				g.series = path.Dir(dir)
 				g.number, g.title, _ = parseBookName(path.Base(dir))
+				g.rank = numberRank(g.number)
+			}
+			continue
+		}
+		if dir != "." && (hasSeasons[path.Dir(dir)] || hasEpisodes[dir]) {
+			for _, f := range folders[dir] {
+				g := add(dir, f)
+				g.title = path.Base(dir)
+				if !hasSeasons[path.Dir(dir)] {
+					continue
+				}
+				g.series, g.rank = path.Dir(dir), math.Inf(1) // extras come last
+				if m := seasonName.FindStringSubmatch(g.title); m != nil {
+					g.title, g.rank = "Season "+m[1], numberRank(m[1])
+				}
 			}
 			continue
 		}
@@ -106,7 +200,7 @@ func groupFiles(files []string, album func(rel string) string) []*group {
 			case numbered && (m4b || separate):
 				// NUL cannot occur in a path, so this never collides with a folder.
 				g := add(dir+"\x00"+path.Base(f), f)
-				g.series, g.number, g.title = dir, number, title
+				g.series, g.number, g.title, g.rank = dir, number, title, numberRank(number)
 			case m4b:
 				name := album(f)
 				if name == "" {
@@ -119,6 +213,11 @@ func groupFiles(files []string, album func(rel string) string) []*group {
 		}
 	}
 	return out
+}
+
+func numberRank(number string) float64 {
+	n, _ := strconv.ParseFloat(number, 64)
+	return n
 }
 
 func isM4B(rel string) bool { return strings.EqualFold(path.Ext(rel), ".m4b") }

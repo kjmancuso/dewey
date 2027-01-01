@@ -907,3 +907,92 @@ func TestTrackCover(t *testing.T) {
 		}
 	}
 }
+
+func TestParseEpisode(t *testing.T) {
+	t.Parallel()
+	for rel, want := range map[string]string{
+		"D/Season 01/S01E07 - Luck, Like Your Mom/S01E07 - Luck, Like Your Mom - 09 - Scene 7.mp3": "S01E07|Luck, Like Your Mom|Scene 7",
+		"D/Season 01/S01E01 - Thank You/S01E01 - Thank You - 02 - Scene 1 - Introduction.mp3":      "S01E01|Thank You|Scene 1 - Introduction",
+		"D/S01E05 - Smile. Wave!/S01E05 - Smile. Wave! - 06 - Causewells Sale.mp3":                 "S01E05|Smile. Wave!|Causewells Sale",
+		"D/S01E02 - Ayu\u0301dame/S01E02 - Ay\u00fadame - 08 - Scene 7.mp3":                        "S01E02|Ayu\u0301dame|Scene 7",
+		"D/S01E02 - Name/03 - Scene 2.mp3":                                                         "S01E02|Name|Scene 2",
+		"D/S01E02 - Name/CD 1/03 - Scene 2.mp3":                                                    "S01E02|Name|Scene 2",
+		"D/S01E02 - Name - 03 - Scene 2.mp3":                                                       "S01E02|Name|Scene 2",
+		"D/S01E02-03 - Scene 2.mp3":                                                                "S01E02||Scene 2",
+		"D/s01e02 - Name.mp3":                                                                      "S01E02||Name",
+		"D/S01E02.mp3":                                                                             "S01E02||S01E02",
+		"D/Bonus/B0 - Wondercrawl.mp3":                                                             "",
+	} {
+		got := ""
+		if episode, name, title, ok := parseEpisode(rel); ok {
+			got = episode + "|" + name + "|" + title
+		}
+		if got != want {
+			t.Errorf("%s: got %q, want %q", rel, got, want)
+		}
+	}
+}
+
+func TestSeasons(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFiles(t, root,
+		"Show/Bonus/B0 - X.mp3", "Show/Bonus/B1 - Y.mp3",
+		"Show/Season 10/S10E01 - Z/S10E01 - Z - 01 - Scene 1.mp3",
+		"Show/Season 02/S02E01 - C/S02E01 - C - 01 - Scene 1.mp3",
+		"Show/Season 01/S01E02 - B/S01E02 - B - 01 - Scene 1.mp3",
+		"Show/Season 01/S01E01 - A/S01E01 - A - 10 - Credits.mp3",
+		"Show/Season 01/S01E01 - A/S01E01 - A - 02 - Scene 1.mp3",
+		"Flat/S01E01 - A/01 - Start.mp3", "Flat/S01E02 - B/01 - End.mp3")
+	lib, err := NewLibrary(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lib.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, b := range lib.Books() {
+		s := b.Series + "|" + b.Title
+		for _, tr := range b.Tracks {
+			s += "|" + tr.Episode + " " + tr.Title
+		}
+		got = append(got, s)
+	}
+	want := []string{
+		"Show|Season 1|S01E01 Scene 1|S01E01 Credits|S01E02 Scene 1",
+		"Show|Season 2|S02E01 Scene 1",
+		"Show|Season 10|S10E01 Scene 1",
+		"Show|Bonus| B0 - X| B1 - Y",
+		"|Flat|S01E01 Start|S01E02 End",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+
+	// Progress saved when each episode was a book of its own.
+	store, err := OpenStore(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	s := NewServer(store, lib, slog.New(slog.DiscardHandler), nil, nil)
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	c := newClient(t, srv.URL)
+	c.do("POST", "/api/setup", creds("kay", "password1"), 200, nil)
+	season := lib.Books()[0]
+	old := &Book{ID: "old", Tracks: season.Tracks[:2]}
+	lib.mu.Lock()
+	lib.byID["old"], lib.byTrack[season.Tracks[1].ID] = old, old
+	lib.mu.Unlock()
+	c.do("PUT", "/api/books/old/progress", save{Progress{TrackID: season.Tracks[1].ID, Position: 9, Duration: 9, Finished: true}, "a", true}, 200, nil)
+	if err := lib.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	var p *Progress
+	c.do("GET", "/api/books/"+season.ID+"/progress", nil, 200, &p)
+	if p == nil || p.Finished || p.TrackID != season.Tracks[2].ID || p.Position != 0 {
+		t.Errorf("finished episode: got %+v, want the start of the next one", p)
+	}
+}
