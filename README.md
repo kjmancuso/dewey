@@ -201,7 +201,8 @@ Shows with seasons and episodes work too:
 Episodes are listed by name on the book's page. The folder for each one is
 optional: files named like `S01E02-03 - Scene 2.mp3` are grouped as well. An
 episode shows the image embedded in its first file, or else one in its folder,
-or else the book's cover.
+or in its other files, or else the book's cover. Seasons and extras without any
+art use an image in the show's folder, or else the cover of another season.
 
 Chapters inside `.m4b` and `.m4a` files are listed on the book's page and used by
 the player's previous/next buttons and slider.

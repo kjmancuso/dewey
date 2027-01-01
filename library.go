@@ -57,8 +57,9 @@ type Book struct {
 	Number   string  `json:"number,omitempty"`   // place in the series, like "2" or "1.5"
 	Tracks   []Track `json:"tracks"`
 
-	coverFile string  // image file next to the audio, if there is no embedded cover
-	rank      float64 // order within the series
+	coverFile  string  // image file next to the audio, if there is no embedded cover
+	coverTrack string  // audio file with the cover embedded, if it is not in an image file
+	rank       float64 // order within the series
 }
 
 func (b *Book) Track(id string) (Track, bool) {
@@ -198,6 +199,7 @@ func (l *Library) Scan() error {
 		}
 	}
 	slices.SortFunc(books, compareBooks)
+	shareShowCovers(books)
 
 	// If the library went away while tags were being read, titles and grouping
 	// are wrong. Keep the previous list.
@@ -249,7 +251,9 @@ func (l *Library) newBook(g *group, images map[string]string) *Book {
 			b.Title = strings.TrimSpace(m.Title())
 		}
 		b.Author = cmp.Or(strings.TrimSpace(m.AlbumArtist()), strings.TrimSpace(m.Artist()))
-		b.HasCover = pictureOf(m) != nil
+		if _, _, err := checkImage(pictureOf(m)); err == nil {
+			b.HasCover, b.coverTrack = true, first
+		}
 	}
 	if g.series != "" {
 		// The name says more than the tags, which often hold the series instead.
@@ -284,40 +288,89 @@ func (l *Library) newBook(g *group, images map[string]string) *Book {
 		if b.coverFile == "" && inDisc(first) {
 			b.coverFile = images[path.Dir(dir)]
 		}
-		if b.coverFile == "" && b.Series != "" && b.Number == "" {
-			b.coverFile = images[g.series] // the show's
+		if b.coverFile == "" && (b.inShow() || b.Tracks[0].Episode != "") {
+			l.findShowCover(b)
+			if b.coverFile == "" && b.coverTrack == "" && b.inShow() {
+				b.coverFile = images[g.series]
+			}
 		}
-		b.HasCover = b.coverFile != ""
+		b.HasCover = b.coverFile != "" || b.coverTrack != ""
 	}
 	return b
 }
 
+// inShow reports whether the book is a season of a show, or its extras.
+func (b *Book) inShow() bool { return b.Series != "" && b.Number == "" }
+
+// findShowCover looks for a cover beyond the first file, as the files of a show
+// don't all have one.
+func (l *Library) findShowCover(b *Book) {
+	for _, t := range b.Tracks {
+		if t.coverFile != "" {
+			b.coverFile = t.coverFile
+			return
+		}
+		if _, _, err := l.embeddedImage(t.rel); err == nil {
+			b.coverTrack = t.rel
+			return
+		}
+	}
+}
+
+// shareShowCovers gives seasons and extras without any art the cover of the
+// first book of the show that has one. The books must be sorted.
+func shareShowCovers(books []*Book) {
+	covers := map[string]*Book{}
+	for _, b := range books {
+		if b.inShow() && b.HasCover && covers[b.SeriesID] == nil {
+			covers[b.SeriesID] = b
+		}
+	}
+	for _, b := range books {
+		if from := covers[b.SeriesID]; from != nil && b.inShow() && !b.HasCover {
+			b.HasCover, b.coverFile, b.coverTrack = true, from.coverFile, from.coverTrack
+		}
+	}
+}
+
 // Cover returns the book's cover image and its content type.
 func (l *Library) Cover(b *Book) ([]byte, string, error) {
-	var data []byte
-	if b.coverFile != "" {
-		var err error
-		if data, err = os.ReadFile(l.abs(b.coverFile)); err != nil {
-			return nil, "", err
-		}
-	} else if m := l.readTags(b.Tracks[0].rel); m != nil {
-		data = pictureOf(m)
+	if b.coverFile == "" {
+		return l.embeddedImage(b.coverTrack)
+	}
+	data, err := os.ReadFile(l.abs(b.coverFile))
+	if err != nil {
+		return nil, "", err
 	}
 	return checkImage(data)
 }
 
-// TrackCover returns the image embedded in a track, or else the one in its
-// episode's folder, or else the book's cover.
-// Episodes in one folder can each have their own.
-func (l *Library) TrackCover(b *Book, t Track) ([]byte, string, error) {
-	if m := l.readTags(t.rel); m != nil {
-		if data, ctype, err := checkImage(pictureOf(m)); err == nil {
-			return data, ctype, nil
+// embeddedImage returns the image inside an audio file.
+func (l *Library) embeddedImage(rel string) ([]byte, string, error) {
+	if rel != "" {
+		if m := l.readTags(rel); m != nil {
+			return checkImage(pictureOf(m))
 		}
+	}
+	return nil, "", errors.New("no readable tags")
+}
+
+// TrackCover returns the image embedded in a track, or else the one in its
+// episode's folder, or in another file of the episode, or else the book's cover.
+func (l *Library) TrackCover(b *Book, t Track) ([]byte, string, error) {
+	if data, ctype, err := l.embeddedImage(t.rel); err == nil {
+		return data, ctype, nil
 	}
 	if t.coverFile != "" {
 		if data, err := os.ReadFile(l.abs(t.coverFile)); err == nil {
 			if data, ctype, err := checkImage(data); err == nil {
+				return data, ctype, nil
+			}
+		}
+	}
+	for _, other := range b.Tracks {
+		if t.Episode != "" && other.Episode == t.Episode && other.ID != t.ID {
+			if data, ctype, err := l.embeddedImage(other.rel); err == nil {
 				return data, ctype, nil
 			}
 		}

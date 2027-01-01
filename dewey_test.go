@@ -875,18 +875,22 @@ func TestHomeScreenIcon(t *testing.T) {
 	}
 }
 
+func pngData(s string) string { return "\x89PNG\x0D\x0A\x1A\x0A" + s }
+
+// withPicture returns an ID3v2.3 tag holding only a picture.
+func withPicture(s string) string {
+	frame := "\x00image/png\x00\x03\x00" + pngData(s)
+	return "ID3\x03\x00\x00\x00\x00\x00" + string([]byte{byte(len(frame) + 10)}) +
+		"APIC\x00\x00\x00" + string([]byte{byte(len(frame))}) + "\x00\x00" + frame
+}
+
 func TestTrackCover(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	writeFiles(t, root, "Show/S01E01-01 - Scene 1.mp3", "Show/S01E02-01 - Scene 1.mp3", "Show/cover.png")
-	png := func(s string) string { return "\x89PNG\x0D\x0A\x1A\x0A" + s }
-	// An ID3v2.3 tag holding only a picture.
-	frame := "\x00image/png\x00\x03\x00" + png("episode")
-	size := string([]byte{0, 0, 0, byte(len(frame))})
-	tagSize := string([]byte{0, 0, 0, byte(len(frame) + 10)})
 	for name, data := range map[string]string{
-		"S01E02-01 - Scene 1.mp3": "ID3\x03\x00\x00" + tagSize + "APIC" + size + "\x00\x00" + frame,
-		"cover.png":               png("book"),
+		"S01E02-01 - Scene 1.mp3": withPicture("episode"),
+		"cover.png":               pngData("book"),
 	} {
 		if err := os.WriteFile(filepath.Join(root, "Show", name), []byte(data), 0o600); err != nil {
 			t.Fatal(err)
@@ -900,7 +904,7 @@ func TestTrackCover(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := lib.Books()[0]
-	for i, want := range []string{png("book"), png("episode")} {
+	for i, want := range []string{pngData("book"), pngData("episode")} {
 		data, ctype, err := lib.TrackCover(b, b.Tracks[i])
 		if err != nil || string(data) != want || ctype != "image/png" {
 			t.Errorf("track %d: got %q %q %v, want %q", i, data, ctype, err, want)
@@ -994,5 +998,56 @@ func TestSeasons(t *testing.T) {
 	c.do("GET", "/api/books/"+season.ID+"/progress", nil, 200, &p)
 	if p == nil || p.Finished || p.TrackID != season.Tracks[2].ID || p.Position != 0 {
 		t.Errorf("finished episode: got %+v, want the start of the next one", p)
+	}
+}
+
+func TestShowCovers(t *testing.T) {
+	t.Parallel()
+	const s1, s2 = "Show/Season 01/S01E01 - A/", "Show/Season 02/S02E01 - B/"
+	for name, c := range map[string]struct {
+		art  map[string]string
+		want []string // covers of season 1, season 2, bonus, and S02E01
+	}{
+		"later file": {
+			art:  map[string]string{s1 + "01 - x.mp3": withPicture("one"), s2 + "02 - y.mp3": withPicture("two")},
+			want: []string{"one", "two", "one", "two"},
+		},
+		"later file of the extras": {
+			art:  map[string]string{s2 + "01 - x.mp3": withPicture("two"), "Show/Bonus/B1 - Y.mp3": withPicture("extra")},
+			want: []string{"two", "two", "extra", "two"},
+		},
+		"image of the show": {
+			art:  map[string]string{s1 + "01 - x.mp3": withPicture("one"), "Show/cover.png": pngData("show")},
+			want: []string{"one", "show", "show", "show"},
+		},
+		"none": {want: []string{"", "", "", ""}},
+	} {
+		root := t.TempDir()
+		writeFiles(t, root, s1+"01 - x.mp3", s2+"01 - x.mp3", s2+"02 - y.mp3", "Show/Bonus/B0 - X.mp3", "Show/Bonus/B1 - Y.mp3")
+		for rel, data := range c.art {
+			if err := os.WriteFile(filepath.Join(root, rel), []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lib, err := NewLibrary(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lib.Scan(); err != nil {
+			t.Fatal(err)
+		}
+		books := lib.Books()
+		var got []string
+		add := func(data []byte, _ string, _ error) { got = append(got, strings.TrimPrefix(string(data), pngData(""))) }
+		for i, b := range books {
+			add(lib.Cover(b))
+			if b.HasCover != (got[i] != "") {
+				t.Errorf("%s: %s: HasCover is %v", name, b.Title, b.HasCover)
+			}
+		}
+		add(lib.TrackCover(books[1], books[1].Tracks[0]))
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
 	}
 }
